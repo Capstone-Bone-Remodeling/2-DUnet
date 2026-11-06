@@ -1,0 +1,20 @@
+# Virtual environments
+unet_env/
+pytorch_env/
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS / editor
+desktop.ini
+Thumbs.db
+.vscode/
+
+# Large model / data files (GitHub rejects files > 100 MB)
+*.pt
+*.pth
+*.ckpt
