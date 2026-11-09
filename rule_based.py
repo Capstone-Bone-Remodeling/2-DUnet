@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+import numpy as np
+
 from contract import (
     BASE_NUM_FEATURES,
     IGNORE_INDEX,
@@ -65,8 +67,13 @@ class NetworkTopology:
 # ---------------------------------------------------------------------------
 
 def get_in_plane(values: list) -> list:
-    """Return the [y, x] part of a [z, y, x] list."""
-    raise NotImplementedError
+    """Return the [y, x] part of a [z, y, x] list.
+
+    Example: get_in_plane([2.0, 0.5, 0.5]) -> [0.5, 0.5]
+    """
+    if len(values) != 3:
+        raise ValueError(f"expected a [z, y, x] list of length 3, got {values}")
+    return [values[IN_PLANE_AXES[0]], values[IN_PLANE_AXES[1]]]
 
 
 def compute_target_spacing(fingerprint: DatasetFingerprint) -> list[float]:
@@ -74,21 +81,47 @@ def compute_target_spacing(fingerprint: DatasetFingerprint) -> list[float]:
 
     z spacing is ignored: slices are never resampled along z in the 2D configuration.
     """
-    raise NotImplementedError
+    if not fingerprint.spacings:
+        raise ValueError("fingerprint has no spacings")
+    in_plane = np.array([get_in_plane(s) for s in fingerprint.spacings], dtype=float)  # (n_stacks, 2)
+    if np.any(in_plane <= 0):
+        raise ValueError("all spacings must be positive")
+    target = np.median(in_plane, axis=0)  # median of each column: y, then x
+    logger.info("target spacing [y, x] = %s um", target.tolist())
+    return [float(target[0]), float(target[1])]
 
 
 def compute_slice_shape_at_spacing(
     shape_zyx: list[int], spacing_zyx: list[float], target_spacing_yx: list[float]
 ) -> list[int]:
-    """In-plane shape [Y, X] a stack's slices would have after resampling (rounded)."""
-    raise NotImplementedError
+    """In-plane shape [Y, X] a stack's slices would have after resampling (rounded).
+
+    Physical size stays the same: pixels * spacing = new_pixels * target_spacing.
+    Example: 512 pixels at 0.5 um resampled to 1.0 um -> 256 pixels.
+    """
+    shape_yx = np.array(get_in_plane(shape_zyx), dtype=float)
+    spacing_yx = np.array(get_in_plane(spacing_zyx), dtype=float)
+    target = np.array(target_spacing_yx, dtype=float)
+    new_shape = np.round(shape_yx * spacing_yx / target).astype(int)
+    new_shape = np.maximum(new_shape, 1)  # never shrink an axis to 0 pixels
+    return [int(new_shape[0]), int(new_shape[1])]
 
 
 def compute_median_slice_shape(
     fingerprint: DatasetFingerprint, target_spacing_yx: list[float]
 ) -> list[int]:
     """Median over all stacks of compute_slice_shape_at_spacing(...). Returns [Y, X]."""
-    raise NotImplementedError
+    if len(fingerprint.shapes) != len(fingerprint.spacings):
+        raise ValueError("fingerprint.shapes and fingerprint.spacings have different lengths")
+    shapes = np.array(
+        [
+            compute_slice_shape_at_spacing(shape, spacing, target_spacing_yx)
+            for shape, spacing in zip(fingerprint.shapes, fingerprint.spacings)
+        ]
+    )  # (n_stacks, 2)
+    median = np.round(np.median(shapes, axis=0)).astype(int)
+    logger.info("median slice shape [Y, X] at target spacing = %s", median.tolist())
+    return [int(median[0]), int(median[1])]
 
 
 # ---------------------------------------------------------------------------
