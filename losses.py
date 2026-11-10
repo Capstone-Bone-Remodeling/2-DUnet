@@ -17,9 +17,24 @@ def dice_loss(probs: torch.Tensor, target_onehot: torch.Tensor, eps: float = 1e-
 
 # 2. Cross-entropy loss function 
 def cross_entropy_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-""" format is (B,C,H,W)"""
+""" format is (B,C,H,W) for logits and (B,H,W) for target"""
 
     return F.cross_entropy(logits,target)
 # ------------------------------------------------------------------------
+
+# 3. Combined Dice + CE loss at each resolution change/stage
+def dice_ce_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+
+  ce = cross_entropy_loss(logits, target)
+
+  probs = F.softmax(logits,dim=1)
+  num_classes = logits.shape[1]
+  target_onehot = F.onehot(target, num_classes=num_classes).permute(0,3,1,2).float()
+  dice = dice_loss(probs, target_onehot)
+
+  return ce + dice
+
+# -----------------------------------------------------------------------------------------
+  
 
   
