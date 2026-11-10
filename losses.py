@@ -36,7 +36,7 @@ def dice_ce_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 
 # -----------------------------------------------------------------------------------------
 # 4. Downsample the ground-truth mask to match an auxiliary output's
-#    resolution MUST use nearest-neighbor 
+#    resolution must use nearest-neighbor 
 
 def downsample_mask(mask: torch.Tensor, target_size: tuple) -> torch.Tensor:
     """
@@ -50,9 +50,8 @@ def downsample_mask(mask: torch.Tensor, target_size: tuple) -> torch.Tensor:
 # --------------------------------------------------------------------------- 
 # 5. Deep-supervision stage weights, normalized to sum to 1
 
-#    Standard nnU-Net schemeeach progressively lower-resolution stage gets
-#    half the weight of the one above it (full resolution matters most, but
-#    every included stage still contributes gradient).
+#    Standard nnU-Net scheme each progressively lower-resolution stage
+#    half the weight of the one above it (full resolution matters most
 
 def compute_ds_weights(num_stages: int) -> torch.Tensor:
     weights = torch.tensor([1.0 / (2 ** i) for i in range(num_stages)])
@@ -64,10 +63,10 @@ def compute_ds_weights(num_stages: int) -> torch.Tensor:
 def deep_supervision_loss(outputs: list, target_mask: torch.Tensor, weights: torch.Tensor = None) -> torch.Tensor:
     """
     outputs: list of logit tensors, one per decoder stage that has an
-             auxiliary head, ORDERED FROM FULL RESOLUTION TO LOWEST
-             RESOLUTION (outputs[0] = full-res final output, outputs[-1] =
-             coarsest auxiliary output). Does NOT include the two
-             lowest-resolution decoder stages -- those have no loss term.
+             auxiliary head, from fullest to lowest res
+             (outputs[0] = full-res final output, outputs[-1] =
+             coarsest auxiliary output). Doesnt include the two
+             lowest-resolution decoder stages --> those have no loss term.
     target_mask: (B, H, W) full-resolution integer ground truth.
     """
     if weights is None:
@@ -84,7 +83,7 @@ def deep_supervision_loss(outputs: list, target_mask: torch.Tensor, weights: tor
  
  
 if __name__ == "__main__":
-    # Minimal shape/logic sanity check -- run in an environment with PyTorch
+    # run in an environment with PyTorch
     # installed (e.g. Colab) to confirm before relying on it in training.
     batch_size, n_classes = 2, 2
     full_res = (64, 64)
