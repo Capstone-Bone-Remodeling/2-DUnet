@@ -16,4 +16,10 @@ def dice_loss(probs: torch.Tensor, target_onehot: torch.Tensor, eps: float = 1e-
   # ----------------------------------------------------------------
 
 # 2. Cross-entropy loss function 
+def cross_entropy_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+""" format is (B,C,H,W)"""
 
+    return F.cross_entropy(logits,target)
+# ------------------------------------------------------------------------
+
+  
