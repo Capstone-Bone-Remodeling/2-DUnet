@@ -11,6 +11,11 @@ PATCH_SIZE = (512, 512)
 IMAGE_DTYPE = torch.float32
 LABEL_DTYPE = torch.int64
 
+# Network width (owned by fixed-parameters; rule_based reads these for memory estimates)
+BASE_NUM_FEATURES = 32
+MAX_NUM_FEATURES = 512
+ 
+
 def check_batch(x, y):
     """Fail loudly if a batch breaks the contract."""
     assert x.dtype == IMAGE_DTYPE and x.ndim == 4, f"image {x.dtype} {tuple(x.shape)}"
