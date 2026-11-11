@@ -2,12 +2,19 @@
 
 import pytest
 
-from contract import ChannelIntensityStats, DatasetFingerprint
+from contract import IN_CHANNELS, ChannelIntensityStats, DatasetFingerprint
 from rule_based import (
+    compute_dataset_total_pixels,
     compute_median_slice_shape,
     compute_slice_shape_at_spacing,
     compute_target_spacing,
+    create_plan,
+    determine_normalization_scheme,
+    determine_resampling_strategy,
+    determine_use_mask_for_norm,
     get_in_plane,
+    make_patch_divisible,
+    validate_plan,
 )
 
 
@@ -19,7 +26,7 @@ def make_fingerprint(shapes, spacings):
         num_stacks=len(shapes),
         shapes=shapes,
         spacings=spacings,
-        foreground_intensity_stats=[stats, stats],
+        foreground_intensity_stats=[stats] * IN_CHANNELS,
     )
 
 
@@ -90,3 +97,51 @@ def test_median_slice_shape_mixed_sizes():
         spacings=[[2.0, 0.5, 0.5]] * 3,
     )
     assert compute_median_slice_shape(fp, [0.5, 0.5]) == [512, 512]
+
+
+# --- short functions --------------------------------------------------------
+
+def test_resampling_cubic_images_nearest_labels():
+    r = determine_resampling_strategy()
+    assert (r.order_data, r.order_seg) == (3, 0)
+
+
+def test_one_normalization_entry_per_channel():
+    assert determine_normalization_scheme(TYPICAL) == ["zscore"] * IN_CHANNELS
+    assert determine_use_mask_for_norm(TYPICAL) == [False] * IN_CHANNELS
+
+
+def test_make_patch_divisible():
+    assert make_patch_divisible([512, 512], [6, 6]) == [512, 512]
+    assert make_patch_divisible([600, 600], [6, 6]) == [576, 576]
+    assert make_patch_divisible([30, 30], [6, 6]) == [64, 64]  # never below one multiple
+
+
+def test_dataset_total_pixels():
+    assert compute_dataset_total_pixels(TYPICAL, [0.5, 0.5]) == 5 * 60 * 512 * 512
+
+
+# --- create_plan and validate_plan ------------------------------------------
+
+def test_create_plan_typical():
+    plan = create_plan(TYPICAL, gpu_memory_gb=8)
+    assert plan.target_spacing == [0.5, 0.5]
+    assert plan.patch_size == [512, 512]
+    assert plan.num_pool_per_axis == [6, 6]
+    assert len(plan.conv_kernel_sizes) == 7
+    assert plan.batch_size >= 2
+
+
+def test_create_plan_uses_target_spacing_for_patch():
+    # Pixels twice as big -> after resampling to 1.0 um the slices are 256 wide.
+    fp = make_fingerprint(shapes=[[60, 256, 256]] * 5, spacings=[[2.0, 1.0, 1.0]] * 5)
+    plan = create_plan(fp, gpu_memory_gb=8)
+    assert plan.target_spacing == [1.0, 1.0]
+    assert plan.patch_size == [256, 256]
+
+
+def test_validate_plan_catches_bad_patch():
+    plan = create_plan(TYPICAL, gpu_memory_gb=8)
+    plan.patch_size = [500, 512]
+    with pytest.raises(ValueError):
+        validate_plan(plan)
