@@ -42,14 +42,15 @@ IN_PLANE_AXES = (1, 2)            # indices of y and x in the fingerprint's [z, 
 # Helper result types (local to this module)
 # ---------------------------------------------------------------------------
 
-@dataclass
+@dataclass(frozen=True)
 class ResamplingConfig:
     """How preprocessing should resample each slice.
 
     NOTE: if the Plan in contract.py has no field for this, propose adding one at the team sync.
     """
-    order_data: int   # interpolation order for images (3 = cubic)
-    order_seg: int    # interpolation order for labels (0 = nearest)
+    order_data: int = 3  # interpolation order for images (3 = cubic)
+    order_seg: int = 0    # interpolation order for labels (0 = nearest)
+    resample_axes: tuple[int, ...] = IN_PLANE_AXES # for in-plane resampling (y and x axes only)
 
 
 @dataclass
@@ -101,7 +102,8 @@ def determine_resampling_strategy() -> ResamplingConfig:
     Kept as a function so preprocessing reads the choice from the Plan instead of
     hardcoding it.
     """
-    raise NotImplementedError
+    return ResamplingConfig()
+  
 
 
 # ---------------------------------------------------------------------------
