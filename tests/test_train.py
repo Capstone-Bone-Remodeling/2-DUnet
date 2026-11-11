@@ -1,3 +1,4 @@
+import itertools
 import json
 
 import numpy as np
@@ -6,10 +7,10 @@ import torch
 import torch.nn as nn
 
 from contract import IGNORE_INDEX, IN_CHANNELS, NUM_CLASSES
-from data import build_slices
+from data import build_slices, sample_batch
 from test_data import make_case, make_plan
 from train import (TrainConfig, dice_per_class, get_optimizer, main_output, poly_lr,
-                   simple_ce_loss, train)
+                   set_seed, simple_ce_loss, train, train_one_epoch, validate)
 
 
 class TinyNet(nn.Module):
@@ -78,3 +79,24 @@ def test_train_resumes(tmp_path):
     history = train(TinyNet(), simple_ce_loss, slices, slices, plan, small_cfg(4, 2), tmp_path,
                     num_val_batches=1, resume=True)
     assert [h["epoch"] for h in history] == [0, 1, 2, 3]
+
+
+def test_overfits_single_sample():
+    """One fixed batch, no augmentation: a working loop must memorize it.
+
+    If this fails, the bug is in the training loop / loss / model wiring, not in the data.
+    Swap TinyNet and simple_ce_loss for the real U-Net and loss once they import.
+    """
+    set_seed(0)
+    plan = make_plan(batch_size=2)
+    slices = build_slices({"c0": make_case(z=1)}, plan)
+    batch = sample_batch(slices, plan, np.random.default_rng(0), do_augment=False)
+    model, cfg = TinyNet(), small_cfg(num_epochs=1, iters_per_epoch=300)
+    optimizer = get_optimizer(model, cfg)
+
+    loss = train_one_epoch(model, itertools.repeat(batch), simple_ce_loss, optimizer, cfg)
+    final_loss = simple_ce_loss(model(batch[0]), batch[1]).item()
+    dice = validate(model, [batch], cfg)
+
+    assert final_loss < 0.05, f"final loss {final_loss:.3f} (epoch mean {loss:.3f})"
+    assert dice[0] > 0.95, f"cavity Dice {dice[0]:.3f}"
