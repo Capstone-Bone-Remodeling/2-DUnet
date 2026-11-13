@@ -4,7 +4,12 @@ import pytest
 
 from contract import IN_CHANNELS, ChannelIntensityStats, DatasetFingerprint
 from rule_based import (
+    compute_batch_size,
     compute_dataset_total_pixels,
+    compute_network_topology,
+    compute_patch_size_and_topology,
+    estimate_vram_usage,
+    reduce_patch_size_step,
     compute_median_slice_shape,
     compute_slice_shape_at_spacing,
     compute_target_spacing,
@@ -145,3 +150,74 @@ def test_validate_plan_catches_bad_patch():
     plan.patch_size = [500, 512]
     with pytest.raises(ValueError):
         validate_plan(plan)
+
+
+# --- network topology -------------------------------------------------------
+
+def test_topology_square_512():
+    t = compute_network_topology([512, 512], [0.5, 0.5])
+    assert t.num_pool_per_axis == [6, 6]            # capped at MAX_POOLS_PER_AXIS
+    assert t.pool_op_kernel_sizes == [[2, 2]] * 6
+    assert t.conv_kernel_sizes == [[3, 3]] * 7
+    assert t.patch_size == [512, 512]
+
+
+def test_topology_stops_at_min_feature_map_size():
+    t = compute_network_topology([32, 32], [0.5, 0.5])
+    assert t.num_pool_per_axis == [3, 3]            # 32 -> 16 -> 8 -> 4
+
+
+def test_topology_non_square_pixels():
+    # y pixels 3x bigger than x: pool only x first, and use 1-wide kernels along y.
+    t = compute_network_topology([256, 512], [1.5, 0.5])
+    assert t.pool_op_kernel_sizes[0] == [1, 2]
+    assert t.conv_kernel_sizes[0] == [1, 3]
+    assert t.pool_op_kernel_sizes[1] == [2, 2]      # x has caught up, pool both
+
+
+# --- memory, patch size, batch size -----------------------------------------
+
+def test_vram_grows_with_batch_and_patch():
+    t = compute_network_topology([512, 512], [0.5, 0.5])
+    assert estimate_vram_usage([512, 512], t, 4) > estimate_vram_usage([512, 512], t, 2)
+    small = compute_network_topology([256, 256], [0.5, 0.5])
+    assert estimate_vram_usage([256, 256], small, 2) < estimate_vram_usage([512, 512], t, 2)
+
+
+def test_reduce_patch_step_shrinks_largest_ratio_axis():
+    assert reduce_patch_size_step([512, 512], [512, 1024], [6, 6]) == [448, 512]
+
+
+def test_patch_fits_on_big_gpu():
+    t = compute_patch_size_and_topology([512, 512], [0.5, 0.5], gpu_memory_gb=12)
+    assert t.patch_size == [512, 512]
+
+
+def test_patch_shrinks_on_small_gpu():
+    t = compute_patch_size_and_topology([512, 512], [0.5, 0.5], gpu_memory_gb=1)
+    assert t.patch_size[0] < 512 or t.patch_size[1] < 512
+    for axis in range(2):
+        assert t.patch_size[axis] % 2 ** t.num_pool_per_axis[axis] == 0
+
+
+def test_impossible_gpu_raises():
+    with pytest.raises(ValueError):
+        compute_patch_size_and_topology([512, 512], [0.5, 0.5], gpu_memory_gb=0.001)
+
+
+def test_batch_size_grows_with_gpu_memory():
+    t = compute_network_topology([512, 512], [0.5, 0.5])
+    total = compute_dataset_total_pixels(TYPICAL, [0.5, 0.5])
+    assert compute_batch_size([512, 512], t, 12, total) > compute_batch_size([512, 512], t, 4, total)
+
+
+def test_batch_size_capped_by_dataset():
+    # TYPICAL has 300 slices; 5% of that is 15 patches, no matter how big the GPU.
+    t = compute_network_topology([512, 512], [0.5, 0.5])
+    total = compute_dataset_total_pixels(TYPICAL, [0.5, 0.5])
+    assert compute_batch_size([512, 512], t, 80, total) == 15
+
+
+def test_batch_size_never_below_two():
+    t = compute_network_topology([512, 512], [0.5, 0.5])
+    assert compute_batch_size([512, 512], t, 12, dataset_total_pixels=512 * 512) == 2
