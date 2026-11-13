@@ -9,7 +9,6 @@ Conventions:
 - The fingerprint describes the original 3D stacks: shapes [Z, Y, X], spacing [z, y, x] in µm.
 - Everything this module outputs is 2D / in-plane: shapes [Y, X], spacing [y, x] in µm.
 - All functions are pure: no file I/O, no global state.
-Every function below raises NotImplementedError until it is written.
 """
 
 from __future__ import annotations
@@ -37,6 +36,7 @@ MIN_FEATURE_MAP_SIZE = 4          # stop pooling an axis below this many pixels
 MAX_POOLS_PER_AXIS = 6            # 2D nets can go one level deeper than 3D in practice
 MIN_BATCH_SIZE = 2
 MAX_BATCH_FRACTION_OF_DATASET = 0.05
+MIN_PATCH_SIZE = 64               # smallest useful patch per axis; TODO(team): confirm vs cavity size
 IN_PLANE_AXES = (1, 2)            # indices of y and x in the fingerprint's [z, y, x] lists
 
 
@@ -152,13 +152,40 @@ def compute_network_topology(
 
     At each stage, an axis is pooled (kernel 2) only if:
       - its current feature-map size // 2 >= min_feature_map_size,
-      - its current spacing <= spacing_ratio * the other axis's current spacing,
+      - its current spacing <= spacing_ratio * the finest current spacing,
       - it has been pooled fewer than max_pools_per_axis times.
-    Conv kernels are [3, 3] unless one axis is > spacing_ratio coarser (then 1 on that axis).
+    Conv kernel is 1 on an axis still > spacing_ratio coarser than the finest, else 3.
+    After pooling, the pooled axes' spacing doubles and size halves.
     With square pixels this reduces to: pool both axes until the smaller one hits the minimum.
-    Calls make_patch_divisible at the end.
+
+    Example: [512, 512] at [0.5, 0.5] -> 6 pools per axis, 7 stages of [3, 3] kernels.
     """
-    raise NotImplementedError
+    sizes = list(patch_size_yx)
+    spacing = list(target_spacing_yx)
+    num_pools = [0, 0]
+    pool_kernels: list[list[int]] = []
+    conv_kernels: list[list[int]] = []
+
+    while True:
+        finest = min(spacing)
+        conv_kernels.append([3 if sp <= spacing_ratio * finest else 1 for sp in spacing])
+        pool = [
+            2 if (sizes[a] // 2 >= min_feature_map_size
+                  and spacing[a] <= spacing_ratio * finest
+                  and num_pools[a] < max_pools_per_axis) else 1
+            for a in range(2)
+        ]
+        if pool == [1, 1]:
+            break  # no axis can be pooled: this stage is the bottleneck
+        pool_kernels.append(pool)
+        for a in range(2):
+            if pool[a] == 2:
+                sizes[a] //= 2
+                spacing[a] *= 2
+                num_pools[a] += 1
+
+    patch = make_patch_divisible(patch_size_yx, num_pools)
+    return NetworkTopology(num_pools, pool_kernels, conv_kernels, patch)
 
 
 def make_patch_divisible(patch_size_yx: list[int], num_pool_per_axis: list[int]) -> list[int]:
@@ -177,6 +204,39 @@ def make_patch_divisible(patch_size_yx: list[int], num_pool_per_axis: list[int])
 # 4. Patch size (iterative with GPU memory)
 # ---------------------------------------------------------------------------
 
+# Memory model constants (rough; see gpu_memory_budget for calibration)
+BYTES_PER_VALUE = 4                  # float32
+ACTIVATION_TENSORS_PER_STAGE = 13    # encoder 2 x (conv, norm, act) + decoder upsample, concat, 2 x 3
+USABLE_GPU_FRACTION = 0.85           # leave room for CUDA / PyTorch overhead
+MEMORY_CALIBRATION_FACTOR = 1.0      # TODO(team): measured / estimated, see gpu_memory_budget
+
+
+def stage_features(num_stages: int) -> list[int]:
+    """Feature count per stage: BASE_NUM_FEATURES doubling each stage, capped at MAX_NUM_FEATURES."""
+    return [min(BASE_NUM_FEATURES * 2 ** i, MAX_NUM_FEATURES) for i in range(num_stages)]
+
+
+def estimate_parameter_count(topology: NetworkTopology,
+                             num_input_channels: int = IN_CHANNELS,
+                             num_classes: int = NUM_CLASSES) -> int:
+    """Approximate number of weights in the U-Net described by the topology."""
+    feats = stage_features(len(topology.conv_kernel_sizes))
+    total = 0
+    in_ch = num_input_channels
+    for i, (f, k) in enumerate(zip(feats, topology.conv_kernel_sizes)):
+        k_area = k[0] * k[1]
+        total += k_area * in_ch * f + k_area * f * f           # encoder: 2 convs
+        if i > 0:                                              # decoder at the level above
+            f_up = feats[i - 1]
+            k_up = topology.conv_kernel_sizes[i - 1]
+            p = topology.pool_op_kernel_sizes[i - 1]
+            total += p[0] * p[1] * f * f_up                    # transposed conv
+            total += k_up[0] * k_up[1] * (2 * f_up * f_up + f_up * f_up)  # 2 convs after concat
+        in_ch = f
+    total += feats[0] * num_classes                            # 1x1 output conv
+    return int(total)
+
+
 def estimate_vram_usage(
     patch_size_yx: list[int],
     topology: NetworkTopology,
@@ -184,28 +244,50 @@ def estimate_vram_usage(
     num_input_channels: int = IN_CHANNELS,
     num_classes: int = NUM_CLASSES,
 ) -> float:
-    """Approximate memory cost of one training step.
+    """Approximate GPU memory (bytes) for one training step.
 
-    Simple proxy: sum over stages of (feature-map pixels * num_features), with features
-    starting at BASE_NUM_FEATURES (32) and doubling per stage up to
-    MAX_NUM_FEATURES (512 for 2D in nnU-Net), times batch_size.
-    Returned in arbitrary units; compare against gpu_memory_budget().
+    Activations: for each stage, feature-map pixels * features * ACTIVATION_TENSORS_PER_STAGE,
+    times batch_size. Parameters: weights + gradients + SGD momentum (3 copies).
+    This is a rough model: multiply by MEMORY_CALIBRATION_FACTOR after measuring on our GPU.
     """
-    raise NotImplementedError
+    feats = stage_features(len(topology.conv_kernel_sizes))
+    size_y, size_x = patch_size_yx
+    activation_values = 0
+    for i, f in enumerate(feats):
+        activation_values += size_y * size_x * f
+        if i < len(topology.pool_op_kernel_sizes):
+            size_y //= topology.pool_op_kernel_sizes[i][0]
+            size_x //= topology.pool_op_kernel_sizes[i][1]
+    activations = activation_values * ACTIVATION_TENSORS_PER_STAGE * BYTES_PER_VALUE * batch_size
+    parameters = estimate_parameter_count(topology, num_input_channels, num_classes) * BYTES_PER_VALUE * 3
+    return float((activations + parameters) * MEMORY_CALIBRATION_FACTOR)
 
 
 def gpu_memory_budget(gpu_memory_gb: float) -> float:
-    """Convert GPU VRAM into the same units as estimate_vram_usage.
+    """Bytes of GPU memory the training step may use.
 
-    TODO(team): calibrate by measuring real peak memory for one known patch size and
-    batch size on our GPU.
+    TODO(team): calibrate. Run one training step at a known patch and batch size, read
+    torch.cuda.max_memory_allocated(), and set
+    MEMORY_CALIBRATION_FACTOR = measured / estimate_vram_usage(same patch, topology, batch).
     """
-    raise NotImplementedError
+    if gpu_memory_gb <= 0:
+        raise ValueError("gpu_memory_gb must be positive")
+    return gpu_memory_gb * 1024 ** 3 * USABLE_GPU_FRACTION
 
 
-def reduce_patch_size_step(patch_size_yx: list[int], median_shape_yx: list[int]) -> list[int]:
-    """Shrink the axis with the largest patch_size / median_shape ratio by one step."""
-    raise NotImplementedError
+def reduce_patch_size_step(patch_size_yx: list[int], median_shape_yx: list[int],
+                           num_pool_per_axis: list[int]) -> list[int]:
+    """Shrink the axis with the largest patch_size / median_shape ratio by one step.
+
+    One step is that axis's divisibility factor (2 ** pools), so the patch stays valid.
+    Example: [512, 512] with 6 pools each -> [448, 512].
+    """
+    ratios = [p / m for p, m in zip(patch_size_yx, median_shape_yx)]
+    axis = int(np.argmax(ratios))
+    step = 2 ** num_pool_per_axis[axis]
+    new = list(patch_size_yx)
+    new[axis] = max(step, new[axis] - step)
+    return new
 
 
 def compute_patch_size_and_topology(
@@ -216,8 +298,23 @@ def compute_patch_size_and_topology(
     """Start with patch = median slice shape (nnU-Net 2D aims to fit a whole slice), then loop:
     compute topology -> estimate memory at MIN_BATCH_SIZE -> if over budget, reduce and repeat.
     Returns the final topology (its patch_size field is the final patch size).
+    Raises ValueError if the patch would have to shrink below MIN_PATCH_SIZE (or the
+    median slice size, if slices are smaller than that).
     """
-    raise NotImplementedError
+    budget = gpu_memory_budget(gpu_memory_gb)
+    patch = list(median_shape_yx)
+    while True:
+        topology = compute_network_topology(patch, target_spacing_yx)
+        if estimate_vram_usage(topology.patch_size, topology, MIN_BATCH_SIZE) <= budget:
+            return topology
+        smaller = reduce_patch_size_step(topology.patch_size, median_shape_yx,
+                                         topology.num_pool_per_axis)
+        too_small = any(new < min(MIN_PATCH_SIZE, m) for new, m in zip(smaller, median_shape_yx))
+        if smaller == topology.patch_size or too_small:
+            raise ValueError(f"no patch of at least {MIN_PATCH_SIZE} pixels fits in "
+                             f"{gpu_memory_gb} GB of GPU memory")
+        logger.info("patch %s too big for GPU, trying %s", topology.patch_size, smaller)
+        patch = smaller
 
 
 # ---------------------------------------------------------------------------
@@ -240,13 +337,22 @@ def compute_batch_size(
     topology: NetworkTopology,
     gpu_memory_gb: float,
     dataset_total_pixels: int,
+    max_batch_size: int = 256,
 ) -> int:
     """Largest batch that fits memory, but at least MIN_BATCH_SIZE and at most
     MAX_BATCH_FRACTION_OF_DATASET * dataset_total_pixels / prod(patch_size_yx).
 
     Expect values in the tens for 2D, unlike 3D.
     """
-    raise NotImplementedError
+    budget = gpu_memory_budget(gpu_memory_gb)
+    batch = MIN_BATCH_SIZE
+    while batch < max_batch_size and estimate_vram_usage(patch_size_yx, topology, batch + 1) <= budget:
+        batch += 1
+    patch_pixels = patch_size_yx[0] * patch_size_yx[1]
+    dataset_cap = int(MAX_BATCH_FRACTION_OF_DATASET * dataset_total_pixels / patch_pixels)
+    result = max(MIN_BATCH_SIZE, min(batch, dataset_cap))
+    logger.info("batch size: memory allows %d, dataset cap %d -> %d", batch, dataset_cap, result)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -284,19 +390,15 @@ def create_plan(fingerprint: DatasetFingerprint, gpu_memory_gb: float) -> Plan:
     Resampling orders from determine_resampling_strategy() go into
     plan.resampling_order_data and plan.resampling_order_seg.
 
-    TEMPORARY: until compute_network_topology and the memory functions are written, this uses
-    _temporary_topology and _temporary_batch_size. gpu_memory_gb is not used yet.
+    gpu_memory_gb: memory of the GPU that will train the model, e.g. 8 or 12.
     """
     target_spacing = compute_target_spacing(fingerprint)
     median_shape = compute_median_slice_shape(fingerprint, target_spacing)
     resampling = determine_resampling_strategy()
 
-    # TODO: replace with compute_patch_size_and_topology(median_shape, target_spacing, gpu_memory_gb)
-    topology = _temporary_topology(median_shape)
-
-    # TODO: replace with compute_batch_size(...) once memory estimation exists
+    topology = compute_patch_size_and_topology(median_shape, target_spacing, gpu_memory_gb)
     total_pixels = compute_dataset_total_pixels(fingerprint, target_spacing)
-    batch_size = _temporary_batch_size(topology.patch_size, total_pixels)
+    batch_size = compute_batch_size(topology.patch_size, topology, gpu_memory_gb, total_pixels)
 
     plan = Plan(
         target_spacing=target_spacing,
@@ -313,39 +415,6 @@ def create_plan(fingerprint: DatasetFingerprint, gpu_memory_gb: float) -> Plan:
     validate_plan(plan)
     logger.info("plan: %s", plan)
     return plan
-
-
-# ---------------------------------------------------------------------------
-# TEMPORARY stand-ins (delete once the real functions above are written)
-# ---------------------------------------------------------------------------
-
-TEMPORARY_MAX_BATCH_SIZE = 12   # stand-in for the GPU memory limit
-
-
-def _temporary_topology(patch_size_yx: list[int]) -> NetworkTopology:
-    """Simplified topology for square pixels: pool each axis while it stays >= 4 pixels.
-
-    Ignores the spacing-ratio rule, so it is only right when y and x spacing are equal.
-    """
-    num_pools = []
-    for size in patch_size_yx:
-        n = 0
-        while n < MAX_POOLS_PER_AXIS and size // 2 >= MIN_FEATURE_MAP_SIZE:
-            size //= 2
-            n += 1
-        num_pools.append(n)
-    num_stages = max(num_pools)
-    pool_kernels = [[2 if stage < n else 1 for n in num_pools] for stage in range(num_stages)]
-    conv_kernels = [[3, 3] for _ in range(num_stages + 1)]
-    patch = make_patch_divisible(patch_size_yx, num_pools)
-    return NetworkTopology(num_pools, pool_kernels, conv_kernels, patch)
-
-
-def _temporary_batch_size(patch_size_yx: list[int], dataset_total_pixels: int) -> int:
-    """Applies the real 5% dataset cap, but a fixed memory limit instead of an estimate."""
-    patch_pixels = patch_size_yx[0] * patch_size_yx[1]
-    cap = int(MAX_BATCH_FRACTION_OF_DATASET * dataset_total_pixels / patch_pixels)
-    return max(MIN_BATCH_SIZE, min(TEMPORARY_MAX_BATCH_SIZE, cap))
 
 
 def validate_plan(plan: Plan) -> None:
