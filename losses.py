@@ -1,3 +1,7 @@
+# losses.py
+from contract import NUM_CLASSES, IGNORE_INDEX
+
+
 
 
 import torch
@@ -17,20 +21,26 @@ def dice_loss(probs: torch.Tensor, target_onehot: torch.Tensor, eps: float = 1e-
 
 # 2. Cross-entropy loss function 
 def cross_entropy_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-""" format is (B,C,H,W) for logits and (B,H,W) for target"""
-
-    return F.cross_entropy(logits,target)
+    """ format is (B,C,H,W) for logits and (B,H,W) for target"""
+    return F.cross_entropy(logits, target, ignore_index=IGNORE_INDEX)
 # ------------------------------------------------------------------------
 
 # 3. Combined Dice + CE loss at each resolution change/stage
 def dice_ce_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+  # no labeled voxels at this stage -> zero loss (CE would average over 0 and give nan).
+  # logits.sum() * 0 keeps the result attached to the graph so backward() still works.
+  if not (target != IGNORE_INDEX).any():
+    return logits.sum() * 0.0
 
   ce = cross_entropy_loss(logits, target)
 
   probs = F.softmax(logits,dim=1)
   num_classes = logits.shape[1]
-  target_onehot = F.onehot(target, num_classes=num_classes).permute(0,3,1,2).float()
-  dice = dice_loss(probs, target_onehot)
+  # unlabeled voxels (IGNORE_INDEX) contribute nothing to Dice
+  valid = (target != IGNORE_INDEX).unsqueeze(1).float()          # (B,1,H,W)
+  safe_target = target.clamp(min=0)                               # -1 -> 0 so one_hot works
+  target_onehot = F.one_hot(safe_target, num_classes=num_classes).permute(0,3,1,2).float()
+  dice = dice_loss(probs * valid, target_onehot * valid)
 
   return ce + dice
 
