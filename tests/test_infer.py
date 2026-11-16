@@ -1,4 +1,4 @@
-"""Unit tests for src/inference/infer.py. Synthetic data only; no other modules needed."""
+"""Unit tests for infer.py (repo root). Synthetic data only; no other modules needed."""
 from __future__ import annotations
 
 import sys
@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 
-from src.inference.infer import (  # noqa: E402
+from infer import (  # noqa: E402
     gaussian_importance_map,
     predict_case,
     sliding_window_probs,
@@ -120,3 +120,11 @@ def test_invalid_inputs_raise():
     with pytest.raises(ValueError):
         predict_case(BrightnessNet(), image, [1.0, 1.0, 1.0], _plan(), None,
                      preprocess_fn=_identity_preprocess)
+
+
+def test_default_preprocess_normalizes_and_predicts():
+    image, truth = _fake_cavity()
+    image = image * 50.0 + 200.0  # raw-looking intensities
+    label = predict_case(BrightnessNet(), image, [1.0, 1.0], _plan(), None)
+    assert label.shape == truth.shape
+    assert (label == truth).mean() > 0.95
