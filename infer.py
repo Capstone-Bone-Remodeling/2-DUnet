@@ -190,7 +190,8 @@ def predict_case(model: torch.nn.Module, image: np.ndarray, spacing: Sequence[fl
         raise ValueError(f"spacing must be [y, x], got {list(spacing)}")
 
     if preprocess_fn is None:
-        from src.preprocessing import preprocess_case as preprocess_fn  # type: ignore
+        from preprocessing import preprocess_case as preprocess_fn
+
 
     if device is None:
         device = next(model.parameters()).device if any(True for _ in model.parameters()) \
@@ -221,7 +222,7 @@ if __name__ == "__main__":
     probs = sliding_window_probs(model, image, patch_size=(128, 128))
     print("output shape:", tuple(probs.shape))
     print("sums to 1:", torch.allclose(probs.sum(0), torch.ones(300, 410)))
-
+"""
 #test_infer copy and pasted here:
 test_infer
 
@@ -355,3 +356,4 @@ def test_default_preprocess_normalizes_and_predicts():
     label = predict_case(BrightnessNet(), image, [1.0, 1.0], _plan(), None)
     assert label.shape == truth.shape
     assert (label == truth).mean() > 0.95
+"""
