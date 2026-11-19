@@ -3,7 +3,7 @@ import torch
 import json
 from dataclasses import asdict, dataclass
 
-IN_CHANNELS = 1        # C: set once the team decides (1 intensity channel, or 1 per dye)
+IN_CHANNELS = 2       # C: set once the team decides (1 intensity channel, or 1 per dye)
 NUM_CLASSES = 2        # K: e.g. background, D, M, R; confirm the encoding (should be background and cavity)
 IGNORE_INDEX = -1      # unlabeled pixels; the loss skips these
 PATCH_SIZE = (512, 512)
