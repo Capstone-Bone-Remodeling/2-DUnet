@@ -8,21 +8,28 @@ Conventions:
 - Stacks in memory are numpy arrays (C, Z, Y, X); labels (Z, Y, X), or (Y, X) for a single
   2D ROI that applies to every slice.
 - Label value IGNORE_INDEX marks unlabeled pixels (padding uses it too).
-- Raw TIFF reading is not in here yet: TODO(team) decide the raw axis order first.
+- On disk (section 7): <root>/imagesTr/<case>.tif and <root>/labelsTr/<case>.tif, one TIFF per
+  Z-stack, plus <root>/dataset.json with the cavity of each case. <root> is an argument or the
+  UNET_DATA_ROOT environment variable.
 - Resampling to plan.target_spacing is not done yet: TODO(team) decide whether it lives here
   or in a separate preprocessing step.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterator
 
 import numpy as np
+import tifffile
 import torch
 
-from contract import IGNORE_INDEX, IMAGE_DTYPE, IN_CHANNELS, LABEL_DTYPE, Plan, check_batch
+from contract import (IGNORE_INDEX, IMAGE_DTYPE, IN_CHANNELS, LABEL_DTYPE, NUM_CLASSES, Plan,
+                      check_batch)
 
 logger = logging.getLogger(__name__)
 
@@ -230,3 +237,91 @@ def group_kfold_splits(case_groups: dict[str, str]) -> list[dict[str, list[str]]
         raise ValueError("need at least 2 groups for cross-validation")
     return [{"train": sorted(c for c, g in case_groups.items() if g != group),
              "val": sorted(c for c, g in case_groups.items() if g == group)} for group in groups]
+
+
+# ---------------------------------------------------------------------------
+# 7. Loading the dataset from disk
+# ---------------------------------------------------------------------------
+
+def data_root(root: str | Path | None = None) -> Path:
+    """The dataset folder: `root` if given, else the UNET_DATA_ROOT environment variable."""
+    root = root or os.environ.get("UNET_DATA_ROOT")
+    if not root:
+        raise ValueError("no dataset folder: pass root or set UNET_DATA_ROOT")
+    return Path(root)
+
+
+def read_tiff(path: str | Path, target_axes: str) -> np.ndarray:
+    """Read a TIFF and reorder its axes to target_axes, e.g. "CZYX" or "ZYX".
+
+    The file's own axis labels (ImageJ hyperstack metadata) decide the order, so files saved
+    as ZCYX (ImageJ's order) or CZYX both work. Missing C / Z axes are added with length 1.
+    """
+    with tifffile.TiffFile(path) as tif:
+        series = tif.series[0]
+        data, axes = series.asarray(), series.axes
+    # tifffile calls a plain image sequence I or Q, and interleaved channels S
+    axes = axes.replace("S", "C").replace("I", "Z").replace("Q", "Z")
+    if len(set(axes)) != len(axes):
+        raise ValueError(f"{path}: ambiguous axes {series.axes!r}")
+    for extra in set(axes) - set(target_axes):
+        if data.shape[axes.index(extra)] != 1:
+            raise ValueError(f"{path}: unexpected axis {extra!r} in {series.axes!r}")
+        data = data.squeeze(axes.index(extra))
+        axes = axes.replace(extra, "")
+    for missing in target_axes:
+        if missing not in axes:
+            data, axes = data[None], missing + axes
+    return np.transpose(data, [axes.index(a) for a in target_axes])
+
+
+def load_case(image_path: str | Path, label_path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """One Z-stack: raw image (C, Z, Y, X) in its stored dtype, label (Z, Y, X) int64.
+
+    The image is not normalized, so the same arrays can be used for intensity analysis.
+    """
+    image = read_tiff(image_path, "CZYX")
+    label = read_tiff(label_path, "ZYX").astype(np.int64)
+    if image.shape[0] != IN_CHANNELS:
+        raise ValueError(f"{image_path}: {image.shape[0]} channels, contract expects {IN_CHANNELS}")
+    if image.shape[1:] != label.shape:
+        raise ValueError(f"image {image.shape} does not match label {label.shape} ({image_path})")
+    bad = np.setdiff1d(np.unique(label), [*range(NUM_CLASSES), IGNORE_INDEX])
+    if bad.size:
+        raise ValueError(f"{label_path}: label values {bad.tolist()} outside 0..{NUM_CLASSES - 1}")
+    return image, label
+
+
+def load_dataset(root: str | Path | None = None, case_ids: list[str] | None = None
+                 ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, str]]:
+    """Load imagesTr/labelsTr. Returns (cases, groups).
+
+    cases:  case_id -> (image (C, Z, Y, X), label (Z, Y, X)), ready for build_slices.
+    groups: case_id -> cavity from dataset.json, for group_kfold_splits. Without that entry a
+            case is its own group (and a warning is logged, since splits may then leak).
+    case_ids limits loading to those cases, e.g. one fold's training cases.
+    """
+    root = data_root(root)
+    meta_path = root / "dataset.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    names = sorted(p.stem for p in (root / "imagesTr").glob("*.tif"))
+    if case_ids is not None:
+        missing = set(case_ids) - set(names)
+        if missing:
+            raise ValueError(f"cases not in {root / 'imagesTr'}: {sorted(missing)}")
+        names = [n for n in names if n in case_ids]
+    if not names:
+        raise ValueError(f"no .tif files in {root / 'imagesTr'}")
+
+    cases, groups = {}, {}
+    for name in names:
+        label_path = root / "labelsTr" / f"{name}.tif"
+        if not label_path.exists():
+            raise ValueError(f"{name}: no label file {label_path}")
+        cases[name] = load_case(root / "imagesTr" / f"{name}.tif", label_path)
+        cavity = meta.get("cases", {}).get(name, {}).get("cavity")
+        if cavity is None:
+            logger.warning("%s: no cavity in dataset.json, using the case itself as its group", name)
+        groups[name] = cavity or name
+    logger.info("loaded %d cases from %s (%d groups)", len(cases), root, len(set(groups.values())))
+    return cases, groups
