@@ -18,7 +18,12 @@ Scripts that need an unset item stop with an `OpenItemError` naming it.
 
 ## Run order
 
+Run every command from inside `unet25d/`, not the repository root. The root holds the
+older 2D pipeline, whose `contract.py`, `infer.py` and other modules share names with
+the ones here.
+
 ```bash
+cd unet25d
 export UNET_DATA_ROOT=/path/to/data      # holds raw/ and raw_labels/
 python prepare_slices.py                 # 1. raw/ -> imagesTr/, labelsTr/
 python plan.py                           # 2. -> plan.json (commit it)
