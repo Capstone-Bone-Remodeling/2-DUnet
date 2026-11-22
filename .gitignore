@@ -18,3 +18,9 @@ Thumbs.db
 *.pt
 *.pth
 *.ckpt
+
+# Run outputs (outside Git per the build spec)
+runs/
+eval/
+logs/
+verify_out/
