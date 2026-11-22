@@ -1,143 +1,76 @@
-"""contract.py: fixed parameters, tensor shapes and axis order.
-
-Every team module imports this file and nothing else from the project. It holds
-nnU-Net's *fixed* parameters (Isensee et al. 2021, Methods, "Fixed parameters"):
-the architecture template, optimizer, loss and schedule. Rule-based parameters
-(topology, patch size, batch size, splits) are derived by plan.py and live in
-plan.json.
-
-Design choices
---------------
-* Shapes are written as tuples of axis letters so they can be checked, not just read:
-  K = slice (depth) index, 0 = tissue surface; C = dye; H, W = image rows, columns.
-* OPEN items (raw axis order, specimen grouping, test set) default to None and are
-  read through `require()`, which fails with an explicit message instead of letting
-  code guess.
-* Tensors cross module boundaries as float32 images and int64 targets (what
-  torch's cross-entropy expects); files on disk store labels as uint8.
-"""
-from __future__ import annotations
-
-import numpy as np
+# contract.py — shared spec; every other file imports from here
 import torch
+import json
+from dataclasses import asdict, dataclass
 
-# ---------------------------------------------------------------- labels and data
-NUM_CLASSES = 2              # 0 = not cavity, 1 = cavity. No ignore label: every target pixel is labeled.
-N_DYES = 2                   # C: dyes per slice
-K_MAX = 5                    # slices kept per stack by prepare_slices.py
-K_CHOICES = (1, 3, 5)        # k compared by cross-validation; k = 1 is the 2D baseline
-SURFACE_INDEX = 0            # z index 0 = tissue surface = the labeled slice
+IN_CHANNELS = 2       # C: set once the team decides (1 intensity channel, or 1 per dye)
+NUM_CLASSES = 2        # K: e.g. background, D, M, R; confirm the encoding (should be background and cavity)
+IGNORE_INDEX = -1      # unlabeled pixels; the loss skips these
+PATCH_SIZE = (512, 512)
 
-PREPARED_IMAGE_AXES = "KCHW"  # imagesTr/volNNN.tif, shape (K_MAX, C, H, W), float32
-PREPARED_LABEL_AXES = "HW"    # labelsTr/volNNN.tif, shape (H, W), uint8 in {0, 1}
-IMAGE_DTYPE = np.float32
-LABEL_DTYPE = np.uint8
-TORCH_IMAGE_DTYPE = torch.float32   # network input x: (B, k*C, H, W)
-TORCH_TARGET_DTYPE = torch.int64    # target y: (B, H, W), values in {0, 1}
+IMAGE_DTYPE = torch.float32
+LABEL_DTYPE = torch.int64
 
-# ---------------------------------------------------------------- OPEN items
-# Fill these in before running prepare_slices.py / plan.py. Code that needs them calls
-# require("NAME") and stops with a clear error while they are None.
+# Network width (owned by fixed-parameters; rule_based reads these for memory estimates)
+BASE_NUM_FEATURES = 32
+MAX_NUM_FEATURES = 512
+ 
 
-# Axis order of the raw TIFFs in $UNET_DATA_ROOT/raw, as a string over {Z, C, Y, X}.
-# Find it with:  python prepare_slices.py --inspect
-RAW_AXIS_ORDER: str | None = None          # e.g. "ZCYX"
-
-# Specimen (animal or bone) of each stack, so splits never put one specimen in two sets.
-# If every stack is its own specimen, map each case id to itself.
-SPECIMEN_OF: dict[str, str] | None = None  # e.g. {"vol001": "mouseA", "vol002": "mouseA", ...}
-
-# Case ids held out as the locked test set (whole specimens only). [] = no test set.
-TEST_CASES: list[str] | None = None        # e.g. ["vol004", "vol017", ...]
-
-# Voxel spacing is read from TIFF metadata. Use this ONLY if the raw TIFFs carry none:
-# (z, y, x) in micrometres, applied to every stack.
-SPACING_OVERRIDE_UM: tuple[float, float, float] | None = None
-
-# ---------------------------------------------------------------- preprocessing
-MIN_PIXELS_FOR_NORM = 2      # need at least two values to compute an SD
-NORM_EPS = 1e-8              # nnU-Net ZScoreNormalization uses max(std, 1e-8)
-SPACING_RTOL = 1e-3          # spacings within 0.1% count as identical
-
-# ---------------------------------------------------------------- architecture (nnU-Net 2D template)
-BASE_FEATURES = 32           # features at full resolution
-MAX_FEATURES = 512           # cap for 2D networks
-FEATURE_MULTIPLIER = 2       # doubled per downsampling
-MIN_FEATURE_MAP = 4          # stop downsampling before a map would be < 4 px
-CONV_KERNEL = 3              # 3 x 3, padding = same
-DOWNSAMPLE_STRIDE = 2        # strided conv, first conv of each stage
-BLOCKS_PER_STAGE = 2         # (conv -> instance norm -> leaky ReLU) x 2
-LEAKY_RELU_SLOPE = 0.01
-INSTANCE_NORM_EPS = 1e-5     # torch / nnU-Net default
-# Deep supervision: heads at every decoder resolution except the two lowest. nnU-Net's
-# implementation counts the bottleneck as the lowest resolution, so with 8 stages there
-# are 6 outputs at 512, 256, ..., 16 px (the 8 px decoder stage gets no head).
-DS_EXCLUDE_LOWEST = 2
-
-# ---------------------------------------------------------------- loss
-DICE_SMOOTH = 1e-5           # soft Dice epsilon (our choice; not given in the nnU-Net paper)
-DS_WEIGHT_DECAY = 0.5        # w_{i+1} = w_i / 2, then normalised to sum to 1
-
-# ---------------------------------------------------------------- training (nnU-Net schedule)
-INITIAL_LR = 0.01
-MOMENTUM = 0.99
-NESTEROV = True
-WEIGHT_DECAY = 3e-5          # nnU-Net default (spec silent)
-POLY_EXPONENT = 0.9
-NUM_EPOCHS = 1000
-ITERS_PER_EPOCH = 250
-GRAD_CLIP_NORM = 12.0        # nnU-Net default (spec silent)
-FOREGROUND_OVERSAMPLE = 1 / 3
-MIN_BATCH_SIZE = 2
-MAX_BATCH_FRACTION = 0.05    # one minibatch holds <= 5% of all training voxels
-N_FOLDS = 5
-CHECKPOINT_EVERY = 50        # epochs between latest.pt saves
-AMP_DTYPE = torch.float16    # V100 has no bfloat16
-
-# ---------------------------------------------------------------- inference
-SW_OVERLAP = 0.5             # sliding window, half-patch overlap
-GAUSSIAN_SIGMA_SCALE = 1 / 8 # nnU-Net: sigma = patch_size / 8
-TTA_MIRROR_AXES = ((), (-1,), (-2,), (-2, -1))  # flips of W, H, both. Never K or C.
+def check_batch(x, y):
+    """Fail loudly if a batch breaks the contract."""
+    assert x.dtype == IMAGE_DTYPE and x.ndim == 4, f"image {x.dtype} {tuple(x.shape)}"
+    assert x.shape[1] == IN_CHANNELS, f"expected {IN_CHANNELS} channels, got {x.shape[1]}"
+    assert y.dtype == LABEL_DTYPE and y.ndim == 3, f"label {y.dtype} {tuple(y.shape)}"
+    assert x.shape[0] == y.shape[0] and x.shape[2:] == y.shape[1:], "image/label shape mismatch"
 
 
-class OpenItemError(RuntimeError):
-    """An OPEN item in contract.py is still None."""
+# ---------------------------------------------------------------------------
+# Dataset fingerprint: produced by the fingerprint step, read by rule_based.py
+# Describes the original 3D stacks. Shapes [Z, Y, X]; spacing [z, y, x] in µm.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ChannelIntensityStats:
+    mean: float
+    std: float
+    median: float
+    percentile_00_5: float
+    percentile_99_5: float
 
 
-def require(name: str):
-    """Return the OPEN item `name` from this module, or raise OpenItemError if unset."""
-    value = globals()[name]
-    if value is None:
-        raise OpenItemError(
-            f"contract.{name} is not set. It is an OPEN item in the build spec: fill it in "
-            f"in contract.py before running this step.")
-    return value
+@dataclass
+class DatasetFingerprint:
+    num_stacks: int
+    shapes: list[list[int]]                 # per stack, [Z, Y, X]
+    spacings: list[list[float]]             # per stack, [z, y, x] µm
+    foreground_intensity_stats: list[ChannelIntensityStats]  # one per channel (len IN_CHANNELS)
+    # Labeled pixels only: ignore IGNORE_INDEX and background when computing stats.
 
 
-def check_k(k: int) -> int:
-    """Validate the number of input slices k (1 <= k <= K_MAX)."""
-    if not isinstance(k, int) or not 1 <= k <= K_MAX:
-        raise ValueError(f"k must be an int in [1, {K_MAX}], got {k!r}")
-    return k
+# ---------------------------------------------------------------------------
+# Plan: produced by rule_based.py, read by data.py, Unet_archatecture.py, train.py, infer.py
+# Everything is 2D / in-plane: shapes [Y, X]; spacing [y, x] in µm.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Plan:
+    target_spacing: list[float]             # [y, x] µm
+    patch_size: list[int]                   # [Y, X]
+    batch_size: int
+    num_pool_per_axis: list[int]            # [y, x]
+    pool_op_kernel_sizes: list[list[int]]   # one [y, x] per pooling stage
+    conv_kernel_sizes: list[list[int]]      # one [y, x] per resolution stage
+    normalization_scheme: list[str]         # one per channel, e.g. "zscore"
+    use_mask_for_norm: list[bool]           # one per channel
+    resampling_order_data: int = 3          # cubic for images
+    resampling_order_seg: int = 0           # nearest for labels (keeps IGNORE_INDEX intact)
 
 
-def in_channels(k: int) -> int:
-    """Network input channels for k slices: k * C (2, 6, 10 for k = 1, 3, 5)."""
-    return check_k(k) * N_DYES
+def save_plan(plan: Plan, path: str) -> None:
+    with open(path, "w") as f:
+        json.dump(asdict(plan), f, indent=2)
 
 
-def check_batch(x: torch.Tensor, y: torch.Tensor, k: int) -> None:
-    """Fail loudly if a batch breaks the contract.
-
-    x: (B, k*C, H, W) float32; y: (B, H, W) int64 with values in {0, 1}.
-    """
-    if x.dtype != TORCH_IMAGE_DTYPE or x.ndim != 4:
-        raise ValueError(f"x must be 4D {TORCH_IMAGE_DTYPE}, got {x.dtype} {tuple(x.shape)}")
-    if x.shape[1] != in_channels(k):
-        raise ValueError(f"x has {x.shape[1]} channels, expected k*C = {in_channels(k)}")
-    if y.dtype != TORCH_TARGET_DTYPE or y.ndim != 3:
-        raise ValueError(f"y must be 3D {TORCH_TARGET_DTYPE}, got {y.dtype} {tuple(y.shape)}")
-    if x.shape[0] != y.shape[0] or x.shape[2:] != y.shape[1:]:
-        raise ValueError(f"x {tuple(x.shape)} and y {tuple(y.shape)} do not match")
-    if y.numel() and (y.min() < 0 or y.max() >= NUM_CLASSES):
-        raise ValueError(f"y values must be in [0, {NUM_CLASSES - 1}]")
+def load_plan(path: str) -> Plan:
+    with open(path) as f:
+        return Plan(**json.load(f))

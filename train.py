@@ -1,190 +1,200 @@
-"""train.py (step 4): train one fold for one k.
+"""Training loop for the 2D U-Net (nnU-Net style fixed training parameters).
 
-    python train.py --plan plan.json --fold 0 --k 5
-    python train.py --plan plan.json --fold 0 --k 5 --resume      # continue from latest.pt
-
-Writes runs/k<k>/fold<N>/: log.csv, latest.pt, best.pt, config.json.
-
-Design choices (nnU-Net Methods, "Training procedure")
--------------------------------------------------------
-* SGD, Nesterov, momentum 0.99, initial lr 0.01, poly decay (1 - epoch/1000)^0.9,
-  weight decay 3e-5 (nnU-Net default), gradient clipping at norm 12 (nnU-Net default).
-* 1000 epochs x 250 minibatches; batch size and patch size from plan.json.
-* AMP with float16 on CUDA (the V100 has no bfloat16); float32 on CPU.
-* Validation after every epoch on the fold's validation images, whole image, no
-  augmentation: val loss (same CE + Dice with deep supervision) and val Dice (mean
-  per-image Dice of the full-resolution output). nnU-Net uses an EMA of pseudo-Dice;
-  the spec asks for best.pt whenever validation Dice improves, so we use that.
-* Seed fixed per fold (plan.json "fold_seeds") and written in every log row.
-* Run directory includes k (runs/k5/fold0) so the k = 1, 3, 5 runs do not overwrite
-  each other.
+train() takes an already built model and loss so it does not depend on how
+Unet_archatecture.py / losses.py are written, only on these interfaces:
+- model(x) with x (B, C, Y, X) returns logits (B, NUM_CLASSES, Y, X), or a list of logits
+  from full resolution down (deep supervision; element 0 is the full-resolution output).
+- loss_fn(model_output, y) returns a scalar tensor, with y (B, Y, X) int64.
 """
+
 from __future__ import annotations
 
-import argparse
-import csv
 import json
+import logging
 import random
-import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Callable, Iterator
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
-import wiring as W
+from contract import IGNORE_INDEX, NUM_CLASSES, Plan, check_batch
+from data import Slice2D, batch_iterator
 
-C = W.C
-LOG_FIELDS = ["epoch", "lr", "train_loss", "val_loss", "val_dice", "seed"]
-
-
-def poly_lr(epoch: int, max_epochs: int = C.NUM_EPOCHS, initial: float = C.INITIAL_LR) -> float:
-    """lr = initial * (1 - epoch / max_epochs) ** 0.9."""
-    return initial * (1 - epoch / max_epochs) ** C.POLY_EXPONENT
+logger = logging.getLogger(__name__)
 
 
-def seed_everything(seed: int) -> None:
+@dataclass
+class TrainConfig:
+    """Fixed training parameters. Defaults follow nnU-Net (verify against the paper)."""
+    num_epochs: int = 100            # TODO(team): nnU-Net uses 1000; pick what our GPU time allows
+    iters_per_epoch: int = 250
+    initial_lr: float = 0.01
+    momentum: float = 0.99
+    weight_decay: float = 3e-5
+    poly_exponent: float = 0.9
+    grad_clip_norm: float = 12.0
+    seed: int = 0
+    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+# ---------------------------------------------------------------------------
+# 1. Setup helpers
+# ---------------------------------------------------------------------------
+
+def set_seed(seed: int) -> None:
+    """Seed python, numpy and torch."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
 
 
-def pad_to_multiple(x: torch.Tensor, y: torch.Tensor, m: int):
-    """Zero-pad x (B, ch, H, W) and y (B, H, W) at the bottom/right to multiples of m.
-    Returns x, y, (H, W) of the original."""
-    H, W_ = x.shape[-2:]
-    ph, pw = (-H) % m, (-W_) % m
-    if ph or pw:
-        x = torch.nn.functional.pad(x, (0, pw, 0, ph))
-        y = torch.nn.functional.pad(y, (0, pw, 0, ph))
-    return x, y, (H, W_)
+def get_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Optimizer:
+    """SGD with Nesterov momentum."""
+    return torch.optim.SGD(model.parameters(), lr=cfg.initial_lr, momentum=cfg.momentum,
+                           weight_decay=cfg.weight_decay, nesterov=True)
+
+
+def poly_lr(epoch: int, num_epochs: int, initial_lr: float, exponent: float) -> float:
+    """lr = initial_lr * (1 - epoch / num_epochs) ** exponent, updated once per epoch."""
+    return initial_lr * (1 - epoch / num_epochs) ** exponent
+
+
+def main_output(output: torch.Tensor | list[torch.Tensor]) -> torch.Tensor:
+    """Full-resolution logits, whether or not the model uses deep supervision."""
+    return output[0] if isinstance(output, (list, tuple)) else output
+
+
+# ---------------------------------------------------------------------------
+# 2. One epoch
+# ---------------------------------------------------------------------------
+
+def train_one_epoch(model: torch.nn.Module, batches: Iterator[tuple[torch.Tensor, torch.Tensor]],
+                    loss_fn: Callable, optimizer: torch.optim.Optimizer,
+                    cfg: TrainConfig) -> float:
+    """Run cfg.iters_per_epoch optimizer steps. Returns the mean training loss."""
+    model.train()
+    losses = []
+    for _ in range(cfg.iters_per_epoch):
+        x, y = next(batches)
+        check_batch(x, y)
+        x, y = x.to(cfg.device), y.to(cfg.device)
+        optimizer.zero_grad(set_to_none=True)
+        loss = loss_fn(model(x), y)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm)
+        optimizer.step()
+        losses.append(loss.item())
+    return float(np.mean(losses))
+
+
+# ---------------------------------------------------------------------------
+# 3. Validation
+# ---------------------------------------------------------------------------
+
+def dice_per_class(pred: torch.Tensor, target: torch.Tensor, num_classes: int = NUM_CLASSES) -> list[float]:
+    """Dice for each foreground class (1..num_classes-1); IGNORE_INDEX pixels are skipped.
+
+    pred, target: (B, Y, X) int64. A class absent from both pred and target gets NaN.
+    """
+    valid = target != IGNORE_INDEX
+    scores = []
+    for k in range(1, num_classes):
+        p, t = (pred == k) & valid, (target == k) & valid
+        denom = int(p.sum() + t.sum())
+        scores.append(2 * int((p & t).sum()) / denom if denom else float("nan"))
+    return scores
 
 
 @torch.no_grad()
-def validate(model, val_cases, k: int, dev) -> tuple[float, float]:
-    """Mean val loss and mean per-image Dice over val_cases [(image, label), ...]."""
+def validate(model: torch.nn.Module, val_batches: list[tuple[torch.Tensor, torch.Tensor]],
+             cfg: TrainConfig) -> list[float]:
+    """Dice per foreground class over fixed validation patches (no augmentation).
+
+    This is a quick proxy for model selection. Full-slice sliding-window evaluation
+    belongs to infer.py.
+    """
     model.eval()
-    losses, dices = [], []
-    amp = dev.type == "cuda"
-    for image, label in val_cases:
-        x = torch.from_numpy(W.prepare_input(image, k))[None].to(dev)
-        y = torch.from_numpy(label.astype(np.int64))[None].to(dev)
-        xp, yp, (H, Wd) = pad_to_multiple(x, y, model.divisor)
-        with torch.autocast(dev.type, dtype=C.AMP_DTYPE, enabled=amp):
-            out = model(xp)
-        losses.append(W.compute_loss(out, yp).item())
-        pred = W.main_output(out)[0, :, :H, :Wd].argmax(0).cpu().numpy()
-        dices.append(W.dice_iou(pred, label)[0])
-    model.train()
-    return float(np.mean(losses)), float(np.mean(dices))
+    preds, targets = [], []
+    for x, y in val_batches:
+        logits = main_output(model(x.to(cfg.device)))
+        preds.append(logits.argmax(1).cpu())
+        targets.append(y)
+    return dice_per_class(torch.cat(preds), torch.cat(targets))
 
 
-def save_checkpoint(path: Path, model, opt, scaler, epoch: int, best: float, config: dict):
-    torch.save({"model": model.state_dict(), "optimizer": opt.state_dict(),
-                "scaler": scaler.state_dict(), "epoch": epoch, "best_val_dice": best,
-                "config": config}, path)
+# ---------------------------------------------------------------------------
+# 4. Checkpoints
+# ---------------------------------------------------------------------------
+
+def save_checkpoint(path: Path, model: torch.nn.Module, optimizer: torch.optim.Optimizer,
+                    epoch: int, history: list[dict]) -> None:
+    """Save everything needed to resume after `epoch` finished."""
+    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                "epoch": epoch, "history": history}, path)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--plan", default="plan.json")
-    ap.add_argument("--fold", type=int, required=True)
-    ap.add_argument("--k", type=int, default=C.K_MAX, choices=range(1, C.K_MAX + 1))
-    ap.add_argument("--epochs", type=int, default=C.NUM_EPOCHS)
-    ap.add_argument("--iters", type=int, default=C.ITERS_PER_EPOCH)
-    ap.add_argument("--num-workers", type=int, default=4)
-    ap.add_argument("--out", default="runs")
-    ap.add_argument("--resume", action="store_true")
-    args = ap.parse_args()
-
-    plan = json.load(open(args.plan))
-    fold = plan["folds"][args.fold]
-    seed = plan["fold_seeds"][args.fold]
-    seed_everything(seed)
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    torch.backends.cudnn.benchmark = True       # nnU-Net default
-    run = Path(args.out) / f"k{args.k}" / f"fold{args.fold}"
-    run.mkdir(parents=True, exist_ok=True)
-    config = {"plan": args.plan, "fold": args.fold, "k": args.k, "seed": seed,
-              "epochs": args.epochs, "iters": args.iters, "features": plan["features"],
-              "strides": plan["strides"], "patch_size": plan["patch_size"],
-              "batch_size": plan["batch_size"], "target_spacing_xy": plan["target_spacing_xy"],
-              "train": fold["train"], "val": fold["val"]}
-    (run / "config.json").write_text(json.dumps(config, indent=2))
-
-    print(f"fold {args.fold}, k={args.k}, seed {seed}, device {dev}: "
-          f"{len(fold['train'])} train / {len(fold['val'])} val")
-    train_cases = [W.load_case_for_plan(plan, c)[:2] for c in fold["train"]]
-    val_cases = [W.load_case_for_plan(plan, c)[:2] for c in fold["val"]]
-    loader = W.make_train_loader(plan, train_cases, args.k, seed, args.num_workers, args.iters)
-
-    model = W.build_model(plan, args.k, deep_supervision=True).to(dev)
-    opt = torch.optim.SGD(model.parameters(), lr=C.INITIAL_LR, momentum=C.MOMENTUM,
-                          nesterov=C.NESTEROV, weight_decay=C.WEIGHT_DECAY)
-    scaler = torch.amp.GradScaler("cuda", enabled=dev.type == "cuda")
-    start, best = 0, -1.0
-
-    latest, log_path = run / "latest.pt", run / "log.csv"
-    if args.resume and latest.exists():
-        ck = torch.load(latest, map_location=dev, weights_only=False)
-        model.load_state_dict(ck["model"])
-        opt.load_state_dict(ck["optimizer"])
-        scaler.load_state_dict(ck["scaler"])
-        start, best = ck["epoch"], ck["best_val_dice"]
-        if (run / "best.pt").exists():       # best.pt may be newer than latest.pt
-            best = max(best, torch.load(run / "best.pt", map_location="cpu",
-                                        weights_only=False)["best_val_dice"])
-        print(f"resumed from {latest} at epoch {start}, best val Dice {best:.4f}")
-    elif latest.exists() or log_path.exists():
-        raise SystemExit(f"{run} already has a run; use --resume or another --out")
-
-    # Keep only log rows from epochs the checkpoint covers, then append.
-    rows = []
-    if log_path.exists():
-        with open(log_path, newline="") as f:
-            rows = [r for r in csv.DictReader(f) if int(r["epoch"]) < start]
-    with open(log_path, "w", newline="") as f:
-        w = csv.DictWriter(f, LOG_FIELDS)
-        w.writeheader()
-        w.writerows(rows)
-
-    amp = dev.type == "cuda"
-    for epoch in range(start, args.epochs):
-        t0 = time.time()
-        lr = poly_lr(epoch, args.epochs)
-        for g in opt.param_groups:
-            g["lr"] = lr
-        loader.dataset.set_epoch(epoch)
-        model.train()
-        train_losses = []
-        for x, y in loader:
-            x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
-            opt.zero_grad(set_to_none=True)
-            with torch.autocast(dev.type, dtype=C.AMP_DTYPE, enabled=amp):
-                out = model(x)
-            loss = W.compute_loss(out, y)
-            scaler.scale(loss).backward()
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), C.GRAD_CLIP_NORM)
-            scaler.step(opt)
-            scaler.update()
-            train_losses.append(loss.item())
-        val_loss, val_dice = validate(model, val_cases, args.k, dev)
-        row = {"epoch": epoch, "lr": f"{lr:.6g}", "train_loss": f"{np.mean(train_losses):.5f}",
-               "val_loss": f"{val_loss:.5f}", "val_dice": f"{val_dice:.5f}", "seed": seed}
-        with open(log_path, "a", newline="") as f:
-            csv.DictWriter(f, LOG_FIELDS).writerow(row)
-        msg = (f"epoch {epoch:4d}  lr {lr:.5f}  train {row['train_loss']}  "
-               f"val {row['val_loss']}  Dice {row['val_dice']}  {time.time() - t0:.0f}s")
-        if val_dice > best:
-            best = val_dice
-            save_checkpoint(run / "best.pt", model, opt, scaler, epoch + 1, best, config)
-            msg += "  * best"
-        if (epoch + 1) % C.CHECKPOINT_EVERY == 0 or epoch + 1 == args.epochs:
-            save_checkpoint(latest, model, opt, scaler, epoch + 1, best, config)
-        print(msg, flush=True)
-    print(f"done; best val Dice {best:.4f}")
+def load_checkpoint(path: Path, model: torch.nn.Module,
+                    optimizer: torch.optim.Optimizer) -> tuple[int, list[dict]]:
+    """Restore model and optimizer. Returns (next epoch to run, history)."""
+    state = torch.load(path, map_location="cpu")
+    model.load_state_dict(state["model"])
+    optimizer.load_state_dict(state["optimizer"])
+    return state["epoch"] + 1, state["history"]
 
 
-if __name__ == "__main__":
-    main()
+# ---------------------------------------------------------------------------
+# 5. Top level
+# ---------------------------------------------------------------------------
+
+def train(model: torch.nn.Module, loss_fn: Callable, train_slices: list[Slice2D],
+          val_slices: list[Slice2D], plan: Plan, cfg: TrainConfig, out_dir: str | Path,
+          num_val_batches: int = 10, resume: bool = False) -> list[dict]:
+    """Train, validate after every epoch and keep the latest and best checkpoints.
+
+    Writes to out_dir: checkpoint_latest.pt, checkpoint_best.pt (highest mean foreground
+    Dice), history.json and train_config.json. Returns the per-epoch history.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "train_config.json").write_text(json.dumps(asdict(cfg), indent=2))
+    set_seed(cfg.seed)
+
+    model = model.to(cfg.device)
+    optimizer = get_optimizer(model, cfg)
+    start_epoch, history = 0, []
+    latest = out_dir / "checkpoint_latest.pt"
+    if resume and latest.exists():
+        start_epoch, history = load_checkpoint(latest, model, optimizer)
+        logger.info("resumed from epoch %d", start_epoch)
+
+    batches = batch_iterator(train_slices, plan, seed=cfg.seed + start_epoch)
+    val_iter = batch_iterator(val_slices, plan, seed=cfg.seed + 10_000, do_augment=False)
+    val_batches = [next(val_iter) for _ in range(num_val_batches)]  # same patches every epoch
+    best = max((h["mean_dice"] for h in history), default=-1.0)
+
+    for epoch in range(start_epoch, cfg.num_epochs):
+        lr = poly_lr(epoch, cfg.num_epochs, cfg.initial_lr, cfg.poly_exponent)
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+        train_loss = train_one_epoch(model, batches, loss_fn, optimizer, cfg)
+        dice = validate(model, val_batches, cfg)
+        mean_dice = float(np.nanmean(dice)) if not np.all(np.isnan(dice)) else 0.0
+        history.append({"epoch": epoch, "lr": lr, "train_loss": train_loss,
+                        "val_dice": dice, "mean_dice": mean_dice})
+        logger.info("epoch %d  lr %.5f  loss %.4f  dice %s", epoch, lr, train_loss,
+                    [round(d, 3) for d in dice])
+
+        save_checkpoint(latest, model, optimizer, epoch, history)
+        if mean_dice > best:
+            best = mean_dice
+            save_checkpoint(out_dir / "checkpoint_best.pt", model, optimizer, epoch, history)
+        (out_dir / "history.json").write_text(json.dumps(history, indent=2))
+    return history
+
+
+def simple_ce_loss(output: torch.Tensor | list[torch.Tensor], y: torch.Tensor) -> torch.Tensor:
+    """Cross-entropy on the full-resolution output only. Stand-in until losses.py is usable."""
+    return F.cross_entropy(main_output(output), y, ignore_index=IGNORE_INDEX)

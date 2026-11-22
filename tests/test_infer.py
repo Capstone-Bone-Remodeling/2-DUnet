@@ -1,113 +1,134 @@
+"""Unit tests for infer.py (repo root). Synthetic data only.
+
+Run from the repo root:  pytest tests/
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
-import infer
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
+
+from infer import (  # noqa: E402
+    gaussian_importance_map,
+    predict_case,
+    sliding_window_probs,
+)
 
 
-class Threshold(torch.nn.Module):
-    """Stub net: cavity where channel 0 > 0 (logits +/-10). Optionally returns a DS list.
+class BrightnessNet(torch.nn.Module):
+    """Stub network: class 1 wherever channel 0 is > 0 (logits are +/- 10)."""
 
-    Records the inputs it saw so tests can check flips."""
-
-    def __init__(self, deep_supervision=False):
+    def __init__(self, deep_supervision: bool = False) -> None:
         super().__init__()
-        self.p = torch.nn.Parameter(torch.zeros(1))
         self.deep_supervision = deep_supervision
-        self.seen = []
+        self.dummy = torch.nn.Parameter(torch.zeros(1))
 
-    def forward(self, x):
-        self.seen.append(x.shape)
-        s = x[:, :1] * 10
-        out = torch.cat([-s, s], 1)
-        return [out, out[:, :, ::2, ::2]] if self.deep_supervision else out
-
-
-class LeftBias(torch.nn.Module):
-    """Not mirror-symmetric: cavity probability grows with x (column index)."""
-
-    def __init__(self):
-        super().__init__()
-        self.p = torch.nn.Parameter(torch.zeros(1))
-
-    def forward(self, x):
-        cols = torch.linspace(-3, 3, x.shape[-1]).expand(x.shape[0], 1, *x.shape[-2:])
-        return torch.cat([-cols, cols], 1)
+    def forward(self, x: torch.Tensor):
+        signal = x[:, :1] * 10.0
+        logits = torch.cat([-signal, signal], dim=1)  # (B, 2, H, W)
+        if self.deep_supervision:
+            return [logits, logits[:, :, ::2, ::2]]
+        return logits
 
 
-def _image(h=70, w=90, ch=6):
-    x = -np.ones((ch, h, w), np.float32)
-    x[:, 20:50, 30:70] = 1
-    truth = (x[0] > 0).astype(np.uint8)
-    return x, truth
+def _fake_cavity(h: int = 70, w: int = 90) -> tuple[np.ndarray, np.ndarray]:
+    """2-channel image with a bright square cavity; returns (image, truth)."""
+    image = -np.ones((2, h, w), dtype=np.float32)
+    truth = np.zeros((h, w), dtype=np.uint8)
+    image[:, 20:50, 30:70] = 1.0
+    truth[20:50, 30:70] = 1
+    return image, truth
 
 
-def test_gaussian_map():
-    g = infer.gaussian_importance_map((32, 48))
-    assert g.shape == (32, 48) and g.max() == pytest.approx(1.0)
-    assert (g > 0).all() and g[15:17, 23:25].min() > g[0, 0]
-    assert torch.allclose(g, g.flip(0)) and torch.allclose(g, g.flip(1))
+def _identity_preprocess(image, spacing, plan, fingerprint, label=None):
+    return image.astype(np.float32), None
 
 
-@pytest.mark.parametrize("size,patch,expected", [(512, 512, [0]), (100, 512, [0]),
-                                                  (96, 32, [0, 16, 32, 48, 64]),
-                                                  (70, 32, [0, 13, 25, 38])])
-def test_window_starts(size, patch, expected):
-    s = infer.window_starts(size, patch)
-    assert s == expected
-    assert s[-1] + patch >= size
+def _plan(patch=(32, 32)):
+    return SimpleNamespace(patch_size=list(patch), target_spacing=[1.0, 1.0])
 
 
-def test_window_starts_rejects_bad_overlap():
+def test_gaussian_map_shape_and_peak():
+    g = gaussian_importance_map((32, 48))
+    assert g.shape == (32, 48)
+    assert g.max() == pytest.approx(1.0)
+    assert g[16, 24] > g[0, 0]
+    assert (g > 0).all()
+
+
+def test_sliding_window_probs_sum_to_one_and_cover_image():
+    image, _ = _fake_cavity()
+    probs = sliding_window_probs(BrightnessNet(), torch.from_numpy(image), (32, 32))
+    assert probs.shape == (2, 70, 90)
+    assert torch.allclose(probs.sum(dim=0), torch.ones(70, 90), atol=1e-5)
+    assert torch.isfinite(probs).all()
+
+
+def test_image_smaller_than_patch_is_padded_and_cropped():
+    image = np.ones((2, 10, 12), dtype=np.float32)
+    probs = sliding_window_probs(BrightnessNet(), torch.from_numpy(image), (32, 32))
+    assert probs.shape == (2, 10, 12)
+
+
+def test_predict_case_recovers_cavity():
+    image, truth = _fake_cavity()
+    label = predict_case(BrightnessNet(), image, [1.0, 1.0], _plan(), None,
+                         preprocess_fn=_identity_preprocess)
+    assert label.dtype == np.uint8
+    assert label.shape == truth.shape
+    assert set(np.unique(label)) <= {0, 1}
+    dice = 2 * (label & truth).sum() / (label.sum() + truth.sum())
+    assert dice > 0.99
+
+
+def test_deep_supervision_output_is_handled():
+    image, truth = _fake_cavity()
+    label = predict_case(BrightnessNet(deep_supervision=True), image, [1.0, 1.0],
+                         _plan(), None, preprocess_fn=_identity_preprocess)
+    assert (label == truth).mean() > 0.99
+
+
+def test_mirroring_tta_matches_no_tta_for_symmetric_net():
+    image, _ = _fake_cavity()
+    x = torch.from_numpy(image)
+    a = sliding_window_probs(BrightnessNet(), x, (32, 32), mirror_axes=((),))
+    b = sliding_window_probs(BrightnessNet(), x, (32, 32))
+    assert torch.allclose(a, b, atol=1e-5)
+
+
+def test_resizes_back_to_original_grid_when_preprocessing_resamples():
+    image, truth = _fake_cavity()
+
+    def downsample(img, spacing, plan, fp, label=None):
+        return img[:, ::2, ::2].copy(), None  # pretend target spacing is 2x coarser
+
+    label = predict_case(BrightnessNet(), image, [1.0, 1.0], _plan(), None,
+                         preprocess_fn=downsample)
+    assert label.shape == truth.shape  # original grid, not the resampled grid
+
+
+def test_invalid_inputs_raise():
+    image, _ = _fake_cavity()
     with pytest.raises(ValueError):
-        infer.window_starts(100, 32, overlap=1.0)
-
-
-@pytest.mark.parametrize("patch", [(32, 32), (64, 96), (128, 128)])
-def test_probs_shape_range_and_recovery(patch):
-    x, truth = _image()
-    probs = infer.predict_probs(Threshold(), x, patch)
-    assert probs.shape == (2, 70, 90) and probs.dtype == np.float32
-    np.testing.assert_allclose(probs.sum(0), 1, atol=1e-5)
-    assert probs.min() >= 0 and probs.max() <= 1
-    np.testing.assert_array_equal(infer.probs_to_mask(probs), truth)
-
-
-def test_deep_supervision_output_uses_full_resolution():
-    x, truth = _image(64, 64)
-    probs = infer.predict_probs(Threshold(deep_supervision=True), x, (32, 32))
-    np.testing.assert_array_equal(infer.probs_to_mask(probs), truth)
-
-
-def test_tta_runs_four_flips_and_undoes_them():
-    x, _ = _image(32, 32)
-    net = Threshold()
-    infer.predict_probs(net, x, (32, 32), mirror=True)
-    assert len(net.seen) == 4
-    # A net biased along x: un-flipping must make TTA symmetric in x, i.e. averaging a
-    # left-biased and a right-biased prediction gives ~0.5 everywhere.
-    p = infer.predict_probs(LeftBias(), x, (32, 32), mirror=True)
-    np.testing.assert_allclose(p[1], 0.5, atol=1e-5)
-    p_no = infer.predict_probs(LeftBias(), x, (32, 32), mirror=False)
-    assert p_no[1, 0, -1] > 0.9 and p_no[1, 0, 0] < 0.1
-
-
-def test_tta_never_flips_channels():
-    x = np.zeros((6, 32, 32), np.float32)
-    x[0] = 1.0                                  # only channel 0 positive -> all cavity
-    probs = infer.predict_probs(Threshold(), x, (32, 32), mirror=True)
-    assert probs[1].min() > 0.99
-
-
-def test_rejects_wrong_dims():
+        sliding_window_probs(BrightnessNet(), torch.from_numpy(image), (32, 32), overlap=1.0)
     with pytest.raises(ValueError):
-        infer.predict_probs(Threshold(), np.zeros((1, 2, 32, 32), np.float32), (32, 32))
+        predict_case(BrightnessNet(), image[0], [1.0, 1.0], _plan(), None,
+                     preprocess_fn=_identity_preprocess)
+    with pytest.raises(ValueError):
+        predict_case(BrightnessNet(), image, [1.0, 1.0, 1.0], _plan(), None,
+                     preprocess_fn=_identity_preprocess)
 
 
-def test_largest_component():
-    m = np.zeros((20, 20), np.uint8)
-    m[1:4, 1:4] = 1         # 9 px
-    m[10:15, 10:15] = 1     # 25 px
-    out = infer.keep_largest_component(m)
-    assert out.dtype == np.uint8 and out.sum() == 25 and out[12, 12] == 1
-    assert infer.keep_largest_component(np.zeros((5, 5), np.uint8)).sum() == 0
+def test_default_preprocess_normalizes_and_predicts():
+    """Needs preprocessing.py in the repo root."""
+    image, truth = _fake_cavity()
+    image = image * 50.0 + 200.0  # raw-looking intensities
+    label = predict_case(BrightnessNet(), image, [1.0, 1.0], _plan(), None)
+    assert label.shape == truth.shape
+    assert (label == truth).mean() > 0.95
