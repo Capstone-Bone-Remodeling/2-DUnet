@@ -116,3 +116,9 @@ import dye  # noqa: E402
 threshold_dyes = dye.threshold_dyes      # (C, H, W) raw slice, thresholds, ROI -> (C, H, W) uint8
 dye_stats = dye.dye_stats
 roi_percentiles = dye.roi_percentiles
+
+# --------------------------------------------------------------------- ImageJ ROIs (split-dye data)
+read_imagej_roi = data.read_imagej_roi   # TIFF path -> decoded ROI dict or None
+roi_to_mask = data.roi_to_mask           # ROI dict, (H, W) -> (H, W) uint8
+dye_scores = dye.dye_scores              # dye masks, dye truth, ROI -> per-dye Dice/IoU in ROI
+fit_threshold = dye.fit_threshold        # per-image ROI values, truths -> (threshold, mean Dice)

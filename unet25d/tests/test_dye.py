@@ -1,7 +1,36 @@
 import numpy as np
 import pytest
 
-from dye import dye_stats, roi_percentiles, threshold_dyes
+from dye import dye_scores, dye_stats, fit_threshold, roi_percentiles, threshold_dyes
+
+
+def test_scores_inside_roi_only():
+    pred = np.zeros((2, 4, 4), np.uint8)
+    truth = np.zeros((2, 4, 4), np.uint8)
+    roi = np.zeros((4, 4), np.uint8)
+    roi[:2] = 1
+    pred[0, 0, :2] = 1
+    truth[0, 0, 1:3] = 1          # overlap 1 px inside ROI
+    truth[0, 3, :] = 1            # outside the ROI: ignored
+    s = dye_scores(pred, truth, roi)
+    assert s[0]["dice"] == pytest.approx(2 * 1 / 4) and s[0]["iou"] == pytest.approx(1 / 3)
+    assert s[1] == {"dye": 1, "dice": 1.0, "iou": 1.0}       # both empty
+
+
+def test_fit_threshold_known_answer():
+    # truth = value > 10 in both images: any t in [10, 20) is perfect; the first is chosen
+    v1, v2 = np.array([1, 5, 10, 20, 30]), np.array([2, 10, 25])
+    t, score = fit_threshold([v1, v2], [v1 > 10, v2 > 10])
+    assert score == pytest.approx(1.0) and 10 <= t < 20
+    assert ((v1 > t) == (v1 > 10)).all()
+
+
+def test_fit_threshold_can_select_everything():
+    v = np.array([3.0, 4.0, 5.0])
+    t, score = fit_threshold([v], [np.ones(3)])
+    assert t < 3 and score == pytest.approx(1.0)
+    with pytest.raises(ValueError):
+        fit_threshold([v], [])
 
 
 def _case():

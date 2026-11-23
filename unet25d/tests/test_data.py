@@ -195,3 +195,73 @@ def test_bad_prepared_label_rejected():
     lbl[0, 0] = 2
     with pytest.raises(ValueError):
         data.check_prepared("x", img, lbl)
+
+
+# ------------------------------------------------------------------ ImageJ ROIs
+import struct
+
+
+def encode_roi(rtype: int, top, left, bottom, right, xs=(), ys=(), composite=False) -> bytes:
+    """Minimal ImageJ .roi bytes (header + integer coordinates relative to left/top)."""
+    h = bytearray(64)
+    h[0:4] = b"Iout"
+    h[4:6] = struct.pack(">h", 228)
+    h[6] = rtype
+    h[8:16] = struct.pack(">4h", top, left, bottom, right)
+    h[16:18] = struct.pack(">H", len(xs))
+    if composite:
+        h[36:40] = struct.pack(">i", 10)
+    coords = struct.pack(f">{len(xs)}h", *[x - left for x in xs]) + \
+        struct.pack(f">{len(ys)}h", *[y - top for y in ys])
+    return bytes(h) + coords
+
+
+def test_decode_and_rasterise_polygon_square():
+    b = encode_roi(0, 2, 2, 6, 6, xs=[2, 6, 6, 2], ys=[2, 2, 6, 6])
+    roi = data.decode_imagej_roi(b)
+    assert roi["type"] == "polygon" and roi["x"].tolist() == [2, 6, 6, 2]
+    m = data.roi_to_mask(roi, (8, 8))
+    expected = np.zeros((8, 8), np.uint8)
+    expected[2:6, 2:6] = 1
+    np.testing.assert_array_equal(m, expected)
+
+
+def test_rasterise_triangle_and_clipping():
+    # right triangle (0,0)-(10,0)-(0,10): pixel centres with x + y < 10 are inside
+    roi = data.decode_imagej_roi(encode_roi(7, 0, 0, 10, 10, xs=[0, 10, 0], ys=[0, 0, 10]))
+    m = data.roi_to_mask(roi, (10, 10))
+    yy, xx = np.mgrid[:10, :10] + 0.5
+    np.testing.assert_array_equal(m, (xx + yy < 10).astype(np.uint8))
+    # polygon larger than the image is clipped, not an error
+    big = data.decode_imagej_roi(encode_roi(0, -5, -5, 20, 20, xs=[-5, 20, 20, -5],
+                                            ys=[-5, -5, 20, 20]))
+    assert data.roi_to_mask(big, (8, 8)).all()
+
+
+def test_rect_and_oval():
+    m = data.roi_to_mask(data.decode_imagej_roi(encode_roi(1, 1, 2, 4, 7)), (8, 8))
+    assert m.sum() == 3 * 5 and m[1, 2] == 1 and m[4, 2] == 0
+    o = data.roi_to_mask(data.decode_imagej_roi(encode_roi(2, 0, 0, 20, 20)), (20, 20))
+    assert abs(o.sum() - np.pi * 100) < 15 and o[10, 10] == 1 and o[0, 0] == 0
+
+
+def test_unsupported_rois_rejected():
+    with pytest.raises(ValueError, match="cannot be turned into a mask"):
+        data.roi_to_mask(data.decode_imagej_roi(encode_roi(1, 0, 0, 5, 5, composite=True)), (8, 8))
+    with pytest.raises(ValueError, match="cannot be turned into a mask"):
+        data.roi_to_mask(data.decode_imagej_roi(encode_roi(3, 0, 0, 5, 5)), (8, 8))
+    with pytest.raises(ValueError, match="Iout"):
+        data.decode_imagej_roi(b"nope" * 20)
+
+
+def test_z_spacing_fallback(tmp_path, monkeypatch):
+    tifffile = pytest.importorskip("tifffile")
+    p = tmp_path / "a.tif"
+    tifffile.imwrite(p, np.zeros((3, 4, 4), np.uint8), imagej=True,
+                     resolution=(1 / 0.7, 1 / 0.7), metadata={"axes": "ZYX", "unit": "micron"})
+    monkeypatch.setattr(C, "Z_SPACING_UM", None)
+    with pytest.raises(ValueError, match="no voxel spacing"):
+        data.read_spacing(p)
+    assert data.read_spacing(p, z_default=1.0) == pytest.approx((1.0, 0.7, 0.7), rel=1e-5)
+    monkeypatch.setattr(C, "Z_SPACING_UM", 2.5)
+    assert data.read_spacing(p, z_default=1.0)[0] == 2.5

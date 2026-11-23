@@ -49,6 +49,53 @@ def dye_stats(dye_masks: np.ndarray, roi: np.ndarray) -> list[dict]:
     return out
 
 
+def _dice_iou(pred: np.ndarray, truth: np.ndarray) -> tuple[float, float]:
+    """Binary Dice and IoU; both empty -> (1, 1)."""
+    tp = int(np.count_nonzero(pred & truth))
+    fp = int(np.count_nonzero(pred & ~truth))
+    fn = int(np.count_nonzero(~pred & truth))
+    if tp + fp + fn == 0:
+        return 1.0, 1.0
+    return 2 * tp / (2 * tp + fp + fn), tp / (tp + fp + fn)
+
+
+def dye_scores(dye_masks: np.ndarray, dye_truth: np.ndarray, roi: np.ndarray) -> list[dict]:
+    """Per dye, Dice and IoU of predicted vs true dye pixels, inside the ROI only.
+
+    dye_masks, dye_truth (C, H, W) 0/1; roi (H, W). Returns C dicts {dye, dice, iou}.
+    """
+    inside = roi > 0
+    out = []
+    for d in range(dye_masks.shape[0]):
+        dsc, iou = _dice_iou(dye_masks[d][inside] > 0, dye_truth[d][inside] > 0)
+        out.append({"dye": d, "dice": dsc, "iou": iou})
+    return out
+
+
+def fit_threshold(values: list[np.ndarray], truths: list[np.ndarray],
+                  max_candidates: int = 1024) -> tuple[float, float]:
+    """Threshold t maximising mean Dice of (values > t) vs truth over images, for one dye.
+
+    values, truths: one 1-D array per image (the pixels inside that image's ROI; truths
+    are 0/1). Candidates are the observed intensities (or max_candidates quantiles of
+    them) plus one value below the minimum. Returns (t, mean Dice at t).
+    """
+    if not values or len(values) != len(truths):
+        raise ValueError("need one truth array per value array, at least one image")
+    pooled = np.concatenate(values).astype(np.float64)
+    cand = np.unique(pooled)
+    if cand.size > max_candidates:
+        cand = np.unique(np.quantile(pooled, np.linspace(0, 1, max_candidates)))
+    cand = np.concatenate([[cand[0] - 1], cand])
+    truths = [np.asarray(t) > 0 for t in truths]
+    best_t, best = float(cand[0]), -1.0
+    for t in cand:
+        score = float(np.mean([_dice_iou(v > t, g)[0] for v, g in zip(values, truths)]))
+        if score > best:
+            best_t, best = float(t), score
+    return best_t, best
+
+
 def roi_percentiles(slice_: np.ndarray, roi: np.ndarray, q=(50, 90, 95, 99)) -> list[dict]:
     """Per dye, intensity percentiles inside the ROI, to help choose thresholds.
 

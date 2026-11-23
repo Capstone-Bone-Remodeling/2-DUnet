@@ -1,7 +1,7 @@
 #!/bin/bash
-# train.sbatch: train the 5 cross-validation folds for one k, one fold per V100.
+# train.sbatch: train the 4 cross-validation folds (one per bone) for one k, one fold per V100.
 #
-#   sbatch train.sbatch                       # k = 5, folds 0-4
+#   sbatch train.sbatch                       # k = 5, folds 0-3
 #   K=3 sbatch train.sbatch                   # k = 3
 #   K=1 sbatch --array=2 train.sbatch         # (re)submit one fold
 #
@@ -12,7 +12,7 @@
 # cluster documentation before the first submission.
 
 #SBATCH --job-name=unet25d
-#SBATCH --array=0-4
+#SBATCH --array=0-3
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:v100-sxm2:1
 #SBATCH --cpus-per-task=8

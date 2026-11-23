@@ -94,8 +94,11 @@ def c_depth(name, store):
         elif np.any(np.diff(m) > 0):
             wobbly.append(c)
     if wrong:
-        return report("FAIL", name, f"slice 0 not brighter than slice {C.K_MAX - 1} in "
-                      f"{wrong[:5]}; surface may be at the wrong end")
+        msg = f"slice 0 not brighter than slice {C.K_MAX - 1} in {wrong[:5]}"
+        if C.SURFACE_RULE == "first":       # surface fixed by the lab, not by brightness
+            return report("WARN", name, msg + "; accepted because contract.SURFACE_RULE = "
+                          "'first' (slice 0 is the surface as acquired)")
+        return report("FAIL", name, msg + "; surface may be at the wrong end")
     if wobbly:
         return report("WARN", name, f"mean not strictly decreasing in {wobbly[:5]}")
     report("PASS", name)

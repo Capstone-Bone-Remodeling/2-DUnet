@@ -43,21 +43,40 @@ TORCH_TARGET_DTYPE = torch.int64    # target y: (B, H, W), values in {0, 1}
 # Find it with:  python prepare_slices.py --inspect
 RAW_AXIS_ORDER: str | None = None          # e.g. "ZCYX"
 
-# Specimen (animal or bone) of each stack, so splits never put one specimen in two sets.
-# If every stack is its own specimen, map each case id to itself.
-SPECIMEN_OF: dict[str, str] | None = None  # e.g. {"vol001": "mouseA", "vol002": "mouseA", ...}
+# Specimen (bone) of each stack, so splits never put one specimen in two sets.
+# Stacks are named <bone>_D<day> (day 0, 2, 4); every day of one bone is one specimen.
+# Add new stacks here as they are imaged.
+SPECIMEN_OF: dict[str, str] | None = {
+    "BC08_D0": "BC08", "BC08_D2": "BC08",
+    "BC12_D0": "BC12", "BC12_D2": "BC12",
+    "BC13_D0": "BC13",
+    "BC14_D0": "BC14",
+}
 
 # Case ids held out as the locked test set (whole specimens only). [] = no test set.
-TEST_CASES: list[str] | None = None        # e.g. ["vol004", "vol017", ...]
+# Decided 2026-11-23: with 4 bones there is no test set; 4-fold leave-one-bone-out CV only.
+TEST_CASES: list[str] | None = []
 
 # Voxel spacing is read from TIFF metadata. Use this ONLY if the raw TIFFs carry none:
 # (z, y, x) in micrometres, applied to every stack.
 SPACING_OVERRIDE_UM: tuple[float, float, float] | None = None
 
+# z step in micrometres, used when the TIFFs carry xy spacing but no z spacing (as in the
+# current data). Unknown as of 2026-11-23: until it is set, prepare_split_dyes.py needs
+# --z-spacing-unknown, which records 1.0 as a placeholder and assumes every stack was
+# acquired with the same z step.
+Z_SPACING_UM: float | None = None
+
+# Which end of a stack is the tissue surface. "first": slice 0 as acquired (this lab's
+# data, confirmed 2026-11-23). "brighter": the brighter end, as in the build spec; not
+# used because day-0 and day-2 stacks get brighter in opposite directions.
+SURFACE_RULE = "first"
+
 # ---------------------------------------------------------------- preprocessing
 MIN_PIXELS_FOR_NORM = 2      # need at least two values to compute an SD
 NORM_EPS = 1e-8              # nnU-Net ZScoreNormalization uses max(std, 1e-8)
-SPACING_RTOL = 1e-3          # spacings within 0.1% count as identical
+SPACING_RTOL = 5e-3          # spacings within 0.5% count as identical (day 0 vs day 2
+                             # xy spacing differs by 0.16%: < 1 px across the image)
 
 # ---------------------------------------------------------------- architecture (nnU-Net 2D template)
 BASE_FEATURES = 32           # features at full resolution
@@ -90,7 +109,7 @@ GRAD_CLIP_NORM = 12.0        # nnU-Net default (spec silent)
 FOREGROUND_OVERSAMPLE = 1 / 3
 MIN_BATCH_SIZE = 2
 MAX_BATCH_FRACTION = 0.05    # one minibatch holds <= 5% of all training voxels
-N_FOLDS = 5
+N_FOLDS = 4                  # leave-one-bone-out with 4 bones (spec: 5; fewer specimens)
 CHECKPOINT_EVERY = 50        # epochs between latest.pt saves
 AMP_DTYPE = torch.float16    # V100 has no bfloat16
 

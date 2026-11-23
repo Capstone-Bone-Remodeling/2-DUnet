@@ -18,10 +18,18 @@ def test_to_zcyx_from_other_order():
         P.to_zcyx(s, "ZCY")
 
 
-def test_surface_first_flips_dim_end():
+def test_surface_first_flips_dim_end(monkeypatch):
+    monkeypatch.setattr(C, "SURFACE_RULE", "brighter")
     s = _zcyx()
     out, flipped = P.surface_first(s[::-1])
     assert flipped and np.array_equal(out, s)
+    out, flipped = P.surface_first(s)
+    assert not flipped and np.array_equal(out, s)
+
+
+def test_surface_rule_first_never_flips(monkeypatch):
+    monkeypatch.setattr(C, "SURFACE_RULE", "first")
+    s = _zcyx()[::-1]
     out, flipped = P.surface_first(s)
     assert not flipped and np.array_equal(out, s)
 

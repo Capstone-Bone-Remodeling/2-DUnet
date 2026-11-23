@@ -39,7 +39,13 @@ def to_zcyx(arr: np.ndarray, axis_order: str) -> np.ndarray:
 
 
 def surface_first(stack: np.ndarray, n: int = C.K_MAX) -> tuple[np.ndarray, bool]:
-    """Flip z so the brighter end is index 0. stack (Z, C, Y, X) -> (stack, flipped)."""
+    """Put the surface at index 0. stack (Z, C, Y, X) -> (stack, flipped).
+
+    contract.SURFACE_RULE "first": slice 0 is already the surface, never flip.
+    "brighter": flip z if the last n slices are brighter than the first n.
+    """
+    if C.SURFACE_RULE == "first":
+        return stack, False
     n = max(1, min(n, stack.shape[0] // 2))
     top = float(stack[:n].mean(dtype=np.float64))
     bottom = float(stack[-n:].mean(dtype=np.float64))

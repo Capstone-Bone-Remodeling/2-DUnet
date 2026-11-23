@@ -28,6 +28,7 @@ Design choices
 from __future__ import annotations
 
 import re
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -49,12 +50,13 @@ def read_tiff(path) -> np.ndarray:
     return _tifffile().imread(str(path))
 
 
-def read_spacing(path) -> tuple[float, float, float]:
+def read_spacing(path, z_default: float | None = None) -> tuple[float, float, float]:
     """Voxel spacing (z, y, x) in micrometres from TIFF metadata.
 
     Looks, in order, at OME-XML PhysicalSize{Z,Y,X}, then ImageJ 'spacing' (z) plus the
-    XResolution/YResolution tags (y, x). Falls back to contract.SPACING_OVERRIDE_UM, and
-    raises ValueError if neither gives all three values.
+    XResolution/YResolution tags (y, x). If only z is missing, uses contract.Z_SPACING_UM,
+    else z_default. Otherwise falls back to contract.SPACING_OVERRIDE_UM, and raises
+    ValueError if nothing gives all three values.
     """
     tf = _tifffile()
     with tf.TiffFile(str(path)) as tif:
@@ -91,6 +93,8 @@ def read_spacing(path) -> tuple[float, float, float]:
             x = x if x is not None else from_res("XResolution")
             if z is None and "spacing" in ij and unit:
                 z = float(ij["spacing"]) * _unit_to_um(unit)
+    if z is None and y is not None and x is not None:
+        z = C.Z_SPACING_UM if C.Z_SPACING_UM is not None else z_default
     if None in (z, y, x):
         if C.SPACING_OVERRIDE_UM is not None:
             return tuple(float(s) for s in C.SPACING_OVERRIDE_UM)
@@ -108,6 +112,82 @@ def _unit_to_um(unit: str) -> float:
     if u in ("mm", "millimeter", "millimetre"):
         return 1e3
     raise ValueError(f"unknown length unit {unit!r} in TIFF metadata")
+
+
+# ImageJ ROI binary format ("Iout" header), as ImageJ embeds it in TIFF metadata
+# (tifffile: TiffFile.imagej_metadata["ROI"]). Only area ROIs become masks.
+_ROI_TYPES = {0: "polygon", 1: "rect", 2: "oval", 3: "line", 4: "freeline", 5: "polyline",
+              6: "noroi", 7: "freehand", 8: "traced", 9: "angle", 10: "point"}
+_ROI_POLYGONS = ("polygon", "freehand", "traced")
+
+
+def decode_imagej_roi(roi: bytes) -> dict:
+    """Decode an ImageJ ROI.
+
+    Returns {"type", "top", "left", "bottom", "right", "x", "y"}: bounding box in pixels and,
+    for polygon-like ROIs, integer vertex coordinates (absolute). "composite" ROIs (made by
+    combining selections) are reported but not decoded.
+    """
+    b = bytes(roi)
+    if len(b) < 64 or b[:4] != b"Iout":
+        raise ValueError("not an ImageJ ROI (no 'Iout' header)")
+    rtype = _ROI_TYPES.get(b[6], f"type{b[6]}")
+    top, left, bottom, right = struct.unpack(">4h", b[8:16])
+    n = struct.unpack(">H", b[16:18])[0]
+    if struct.unpack(">i", b[36:40])[0] > 0:
+        rtype = "composite"
+    xs = ys = np.empty(0, dtype=np.int64)
+    if rtype in _ROI_POLYGONS and n:
+        xs = np.array(struct.unpack(f">{n}h", b[64:64 + 2 * n]), dtype=np.int64) + left
+        ys = np.array(struct.unpack(f">{n}h", b[64 + 2 * n:64 + 4 * n]), dtype=np.int64) + top
+    return {"type": rtype, "top": top, "left": left, "bottom": bottom, "right": right,
+            "x": xs, "y": ys}
+
+
+def roi_to_mask(roi: dict, shape) -> np.ndarray:
+    """Area ROI (from decode_imagej_roi) -> (H, W) uint8 mask, 1 = pixel centre inside.
+
+    Supports polygon / freehand / traced, rectangle and oval; raises ValueError otherwise.
+    """
+    H, W = shape
+    t = roi["type"]
+    mask = np.zeros((H, W), dtype=bool)
+    if t == "rect":
+        mask[max(roi["top"], 0):roi["bottom"], max(roi["left"], 0):roi["right"]] = True
+    elif t == "oval":
+        cy, cx = (roi["top"] + roi["bottom"]) / 2, (roi["left"] + roi["right"]) / 2
+        ry, rx = (roi["bottom"] - roi["top"]) / 2, (roi["right"] - roi["left"]) / 2
+        yy, xx = np.arange(H)[:, None] + 0.5, np.arange(W)[None, :] + 0.5
+        mask = ((yy - cy) / ry) ** 2 + ((xx - cx) / rx) ** 2 <= 1
+    elif t in _ROI_POLYGONS:
+        x, y = roi["x"].astype(float), roi["y"].astype(float)
+        if len(x) < 3:
+            raise ValueError(f"{t} ROI has {len(x)} vertices; need >= 3")
+        x2, y2 = np.roll(x, -1), np.roll(y, -1)
+        for r in range(H):                     # scanline fill, even-odd rule
+            yc = r + 0.5
+            cross = (y <= yc) != (y2 <= yc)
+            if not cross.any():
+                continue
+            xi = np.sort(x[cross] + (yc - y[cross]) * (x2[cross] - x[cross])
+                         / (y2[cross] - y[cross]))
+            for a, b in zip(xi[0::2], xi[1::2]):
+                # centres in [a, b): half-open, as ImageJ's polygon filler
+                c0, c1 = max(int(np.ceil(a - 0.5)), 0), min(int(np.ceil(b - 0.5)) - 1, W - 1)
+                if c1 >= c0:
+                    mask[r, c0:c1 + 1] = True
+    else:
+        raise ValueError(f"ImageJ ROI of type {t!r} cannot be turned into a mask. In ImageJ, "
+                         "redraw it as a polygon/freehand/oval selection, or use Edit > "
+                         "Selection > Create Mask and save the mask instead.")
+    return mask.astype(C.LABEL_DTYPE)
+
+
+def read_imagej_roi(path) -> dict | None:
+    """The ImageJ ROI embedded in a TIFF, decoded, or None if the file has none."""
+    with _tifffile().TiffFile(str(path)) as tif:
+        raw = (tif.imagej_metadata or {}).get("ROI")
+    return decode_imagej_roi(raw) if raw is not None else None
 
 
 def write_prepared(root, case: str, image: np.ndarray, label: np.ndarray,
