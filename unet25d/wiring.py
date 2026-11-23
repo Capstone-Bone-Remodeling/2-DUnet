@@ -109,3 +109,10 @@ keep_largest_component = infer.keep_largest_component
 # --------------------------------------------------------------------- metrics
 dice_iou = metrics.dice_iou
 mean_sd = metrics.mean_sd
+
+# --------------------------------------------------------------------- dye thresholding
+import dye  # noqa: E402
+
+threshold_dyes = dye.threshold_dyes      # (C, H, W) raw slice, thresholds, ROI -> (C, H, W) uint8
+dye_stats = dye.dye_stats
+roi_percentiles = dye.roi_percentiles
