@@ -245,9 +245,57 @@ def test_rect_and_oval():
     assert abs(o.sum() - np.pi * 100) < 15 and o[10, 10] == 1 and o[0, 0] == 0
 
 
+def encode_composite(segments, top, left, bottom, right) -> bytes:
+    """ImageJ ShapeRoi bytes: rect header, shape size at 36, then float32 path values.
+    segments: [(code, *coords)], codes 0 move, 1 line, 2 quad, 3 cubic, 4 close."""
+    vals = [float(v) for seg in segments for v in seg]
+    h = bytearray(encode_roi(1, top, left, bottom, right))
+    h[36:40] = struct.pack(">i", len(vals))
+    return bytes(h) + struct.pack(f">{len(vals)}f", *vals)
+
+
+def _square(x0, y0, x1, y1):
+    return [(0, x0, y0), (1, x1, y0), (1, x1, y1), (1, x0, y1), (4,)]
+
+
+def test_composite_two_squares_and_hole():
+    # union of two disjoint squares
+    b = encode_composite(_square(1, 1, 4, 4) + _square(6, 2, 9, 5), 1, 1, 5, 9)
+    roi = data.decode_imagej_roi(b)
+    assert roi["type"] == "composite" and len(roi["paths"]) == 2
+    expected = np.zeros((10, 10), np.uint8)
+    expected[1:4, 1:4] = 1
+    expected[2:5, 6:9] = 1
+    np.testing.assert_array_equal(data.roi_to_mask(roi, (10, 10)), expected)
+    # square with a square hole (ImageJ: Edit > Selection > XOR / subtract)
+    ring = data.decode_imagej_roi(encode_composite(_square(0, 0, 8, 8) + _square(2, 2, 6, 6),
+                                                   0, 0, 8, 8))
+    expected = np.zeros((8, 8), np.uint8)
+    expected[:, :] = 1
+    expected[2:6, 2:6] = 0
+    np.testing.assert_array_equal(data.roi_to_mask(ring, (8, 8)), expected)
+
+
+def test_composite_curves_relative_coords_and_errors():
+    # circle of radius 10 at (12, 12) from 4 cubic Beziers (standard k = 0.5523)
+    k, r, c = 0.5523 * 10, 10, 12
+    segs = [(0, c + r, c),
+            (3, c + r, c + k, c + k, c + r, c, c + r),
+            (3, c - k, c + r, c - r, c + k, c - r, c),
+            (3, c - r, c - k, c - k, c - r, c, c - r),
+            (3, c + k, c - r, c + r, c - k, c + r, c), (4,)]
+    m = data.roi_to_mask(data.decode_imagej_roi(encode_composite(segs, 2, 2, 22, 22)), (24, 24))
+    assert abs(m.sum() - np.pi * r * r) < 12 and m[12, 12] == 1 and m[0, 0] == 0
+    # coordinates stored relative to the bounding box are shifted to image coordinates
+    rel = data.decode_imagej_roi(encode_composite(_square(0, 0, 3, 3), 4, 5, 7, 8))
+    expected = np.zeros((10, 10), np.uint8)
+    expected[4:7, 5:8] = 1
+    np.testing.assert_array_equal(data.roi_to_mask(rel, (10, 10)), expected)
+    with pytest.raises(ValueError, match="truncated"):
+        data.decode_imagej_roi(encode_roi(1, 0, 0, 5, 5, composite=True))
+
+
 def test_unsupported_rois_rejected():
-    with pytest.raises(ValueError, match="cannot be turned into a mask"):
-        data.roi_to_mask(data.decode_imagej_roi(encode_roi(1, 0, 0, 5, 5, composite=True)), (8, 8))
     with pytest.raises(ValueError, match="cannot be turned into a mask"):
         data.roi_to_mask(data.decode_imagej_roi(encode_roi(3, 0, 0, 5, 5)), (8, 8))
     with pytest.raises(ValueError, match="Iout"):

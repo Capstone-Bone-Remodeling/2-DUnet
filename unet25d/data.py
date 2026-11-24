@@ -126,7 +126,9 @@ def decode_imagej_roi(roi: bytes) -> dict:
 
     Returns {"type", "top", "left", "bottom", "right", "x", "y"}: bounding box in pixels and,
     for polygon-like ROIs, integer vertex coordinates (absolute). "composite" ROIs (made by
-    combining selections) are reported but not decoded.
+    combining selections, ImageJ ShapeRoi) also get "paths": a list of (x, y) float arrays,
+    one closed outline per subpath, with curves flattened; "x" and "y" then hold all their
+    vertices concatenated.
     """
     b = bytes(roi)
     if len(b) < 64 or b[:4] != b"Iout":
@@ -134,20 +136,106 @@ def decode_imagej_roi(roi: bytes) -> dict:
     rtype = _ROI_TYPES.get(b[6], f"type{b[6]}")
     top, left, bottom, right = struct.unpack(">4h", b[8:16])
     n = struct.unpack(">H", b[16:18])[0]
-    if struct.unpack(">i", b[36:40])[0] > 0:
-        rtype = "composite"
-    xs = ys = np.empty(0, dtype=np.int64)
-    if rtype in _ROI_POLYGONS and n:
-        xs = np.array(struct.unpack(f">{n}h", b[64:64 + 2 * n]), dtype=np.int64) + left
-        ys = np.array(struct.unpack(f">{n}h", b[64 + 2 * n:64 + 4 * n]), dtype=np.int64) + top
-    return {"type": rtype, "top": top, "left": left, "bottom": bottom, "right": right,
-            "x": xs, "y": ys}
+    shape_size = struct.unpack(">i", b[36:40])[0]
+    out = {"type": rtype, "top": top, "left": left, "bottom": bottom, "right": right,
+           "x": np.empty(0, dtype=np.int64), "y": np.empty(0, dtype=np.int64)}
+    if shape_size > 0:
+        out["type"] = "composite"
+        out["paths"] = _decode_shape_paths(b, shape_size, top, left)
+        out["x"] = np.concatenate([p[0] for p in out["paths"]])
+        out["y"] = np.concatenate([p[1] for p in out["paths"]])
+    elif rtype in _ROI_POLYGONS and n:
+        out["x"] = np.array(struct.unpack(f">{n}h", b[64:64 + 2 * n]), dtype=np.int64) + left
+        out["y"] = np.array(struct.unpack(f">{n}h", b[64 + 2 * n:64 + 4 * n]),
+                            dtype=np.int64) + top
+    return out
+
+
+# ShapeRoi path segment codes (java.awt.geom.PathIterator) and their coordinate counts.
+_SEG_MOVETO, _SEG_LINETO, _SEG_QUADTO, _SEG_CUBICTO, _SEG_CLOSE = 0, 1, 2, 3, 4
+_SEG_NCOORDS = {_SEG_MOVETO: 2, _SEG_LINETO: 2, _SEG_QUADTO: 4, _SEG_CUBICTO: 6, _SEG_CLOSE: 0}
+_CURVE_STEPS = 16            # line segments per flattened Bezier curve
+
+
+def _decode_shape_paths(b: bytes, size: int, top: int, left: int) -> list:
+    """Subpaths of a composite ROI: [(x, y) float arrays], curves flattened to lines.
+
+    The shape is `size` big-endian float32 values after the 64-byte header: a segment code
+    followed by its coordinates, repeated. ImageJ stores image (absolute) coordinates; if
+    they instead sit at the origin of the header's bounding box they are shifted by
+    (left, top).
+    """
+    if len(b) < 64 + 4 * size:
+        raise ValueError(f"composite ROI truncated: needs {size} values, file has "
+                         f"{(len(b) - 64) // 4}")
+    vals = struct.unpack(f">{size}f", b[64:64 + 4 * size])
+    paths, cur, i = [], [], 0
+    while i < size:
+        code = int(vals[i])
+        if code not in _SEG_NCOORDS or i + 1 + _SEG_NCOORDS[code] > size:
+            raise ValueError(f"composite ROI: bad path segment {vals[i]!r} at value {i}")
+        c = vals[i + 1:i + 1 + _SEG_NCOORDS[code]]
+        i += 1 + _SEG_NCOORDS[code]
+        if code == _SEG_MOVETO:
+            if len(cur) >= 3:
+                paths.append(cur)
+            cur = [(c[0], c[1])]
+        elif code == _SEG_LINETO:
+            cur.append((c[0], c[1]))
+        elif code in (_SEG_QUADTO, _SEG_CUBICTO):
+            p0 = np.array(cur[-1] if cur else (c[0], c[1]))
+            ctrl = [p0] + [np.array(c[j:j + 2]) for j in range(0, len(c), 2)]
+            for t in np.linspace(0, 1, _CURVE_STEPS + 1)[1:]:
+                pts = ctrl                       # de Casteljau
+                while len(pts) > 1:
+                    pts = [(1 - t) * a + t * q for a, q in zip(pts, pts[1:])]
+                cur.append(tuple(pts[0]))
+        else:                                    # close
+            if len(cur) >= 3:
+                paths.append(cur)
+            cur = []
+    if len(cur) >= 3:
+        paths.append(cur)
+    if not paths:
+        raise ValueError("composite ROI has no closed outline with >= 3 vertices")
+    xy = [np.array(p, dtype=np.float64).T for p in paths]
+    xmin = min(p[0].min() for p in xy)
+    ymin = min(p[1].min() for p in xy)
+    if (left or top) and abs(xmin - left) > 1 and abs(ymin - top) > 1 \
+            and abs(xmin) <= 1 and abs(ymin) <= 1:
+        xy = [np.stack([p[0] + left, p[1] + top]) for p in xy]
+    return [(p[0], p[1]) for p in xy]
+
+
+def _fill_even_odd(polygons, H: int, W: int) -> np.ndarray:
+    """Scanline fill of one or more closed polygons [(x, y), ...], even-odd rule, so
+    nested outlines become holes. Pixel centres in [a, b) are inside, as ImageJ fills."""
+    xs, ys, x2s, y2s = [], [], [], []
+    for x, y in polygons:
+        x, y = np.asarray(x, float), np.asarray(y, float)
+        xs.append(x), ys.append(y), x2s.append(np.roll(x, -1)), y2s.append(np.roll(y, -1))
+    x, y, x2, y2 = (np.concatenate(a) for a in (xs, ys, x2s, y2s))
+    mask = np.zeros((H, W), dtype=bool)
+    for r in range(H):
+        yc = r + 0.5
+        cross = (y <= yc) != (y2 <= yc)
+        if not cross.any():
+            continue
+        xi = np.sort(x[cross] + (yc - y[cross]) * (x2[cross] - x[cross])
+                     / (y2[cross] - y[cross]))
+        for a, b in zip(xi[0::2], xi[1::2]):
+            c0, c1 = max(int(np.ceil(a - 0.5)), 0), min(int(np.ceil(b - 0.5)) - 1, W - 1)
+            if c1 >= c0:
+                mask[r, c0:c1 + 1] = True
+    return mask
 
 
 def roi_to_mask(roi: dict, shape) -> np.ndarray:
     """Area ROI (from decode_imagej_roi) -> (H, W) uint8 mask, 1 = pixel centre inside.
 
-    Supports polygon / freehand / traced, rectangle and oval; raises ValueError otherwise.
+    Supports polygon / freehand / traced, rectangle, oval and composite (all subpaths filled
+    together with the even-odd rule, so an outline inside another is a hole); raises
+    ValueError otherwise.
     """
     H, W = shape
     t = roi["type"]
@@ -160,22 +248,11 @@ def roi_to_mask(roi: dict, shape) -> np.ndarray:
         yy, xx = np.arange(H)[:, None] + 0.5, np.arange(W)[None, :] + 0.5
         mask = ((yy - cy) / ry) ** 2 + ((xx - cx) / rx) ** 2 <= 1
     elif t in _ROI_POLYGONS:
-        x, y = roi["x"].astype(float), roi["y"].astype(float)
-        if len(x) < 3:
-            raise ValueError(f"{t} ROI has {len(x)} vertices; need >= 3")
-        x2, y2 = np.roll(x, -1), np.roll(y, -1)
-        for r in range(H):                     # scanline fill, even-odd rule
-            yc = r + 0.5
-            cross = (y <= yc) != (y2 <= yc)
-            if not cross.any():
-                continue
-            xi = np.sort(x[cross] + (yc - y[cross]) * (x2[cross] - x[cross])
-                         / (y2[cross] - y[cross]))
-            for a, b in zip(xi[0::2], xi[1::2]):
-                # centres in [a, b): half-open, as ImageJ's polygon filler
-                c0, c1 = max(int(np.ceil(a - 0.5)), 0), min(int(np.ceil(b - 0.5)) - 1, W - 1)
-                if c1 >= c0:
-                    mask[r, c0:c1 + 1] = True
+        if len(roi["x"]) < 3:
+            raise ValueError(f"{t} ROI has {len(roi['x'])} vertices; need >= 3")
+        mask = _fill_even_odd([(roi["x"], roi["y"])], H, W)
+    elif t == "composite" and roi.get("paths"):
+        mask = _fill_even_odd(roi["paths"], H, W)
     else:
         raise ValueError(f"ImageJ ROI of type {t!r} cannot be turned into a mask. In ImageJ, "
                          "redraw it as a polygon/freehand/oval selection, or use Edit > "

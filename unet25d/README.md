@@ -56,8 +56,8 @@ python -m pytest                         # unit tests
 - `imagesTr/<STACK>.tif`: (5, 2, H, W) float32 raw intensities, top 5 slices, slice 0 =
   surface, channel 0 = dye1, channel 1 = dye2.
 - `labelsTr/<STACK>.tif`: (H, W) uint8 cavity mask, rasterised from the dye1 file's ROI.
-  Polygon, freehand, traced, rectangle and oval ROIs are supported. Composite ROIs are
-  rejected with instructions.
+  Polygon, freehand, traced, rectangle, oval and composite ROIs are supported. A composite
+  ROI's outlines are filled together (even-odd), so an outline inside another is a hole.
 - `dyeTr/<STACK>.tif`: (2, H, W) uint8 dye ground truth of slice 0, used by step 6.
 
 `prepare_slices.py` is the spec's original step 1, for stacks that hold both dyes in one
