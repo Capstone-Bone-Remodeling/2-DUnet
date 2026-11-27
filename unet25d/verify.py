@@ -202,12 +202,21 @@ def c_overfit(name, plan, store, k, dev):
         if y.any():
             break
     C.check_batch(x, y, k)
-    if dev.type == "cpu":           # shrink so a CPU run takes minutes: 128 px around cavity
-        s = min(128, x.shape[-1])
-        cy, cx = [int(v) for v in torch.nonzero(y[0])[0]]
-        y0 = int(np.clip(cy - s // 2, 0, x.shape[-2] - s))
-        x0 = int(np.clip(cx - s // 2, 0, x.shape[-1] - s))
-        x, y = x[:, :, y0:y0 + s, x0:x0 + s], y[:, y0:y0 + s, x0:x0 + s]
+    if dev.type == "cpu":
+        # Shrink so a CPU run takes minutes. The crop must survive every downsampling with
+        # >= 2 x 2 px left (instance norm needs > 1 pixel), so it is at least 2 * the total
+        # stride; each sample's crop is centred on its own cavity so none is empty.
+        factor = int(np.prod(plan["strides"]))
+        s = min(max(128, 2 * factor), x.shape[-2], x.shape[-1])
+        xs, ys = [], []
+        for xi, yi in zip(x, y):
+            fg = torch.nonzero(yi)
+            cy, cx = [int(v) for v in fg[len(fg) // 2]] if len(fg) else (0, 0)
+            y0 = int(np.clip(cy - s // 2, 0, x.shape[-2] - s))
+            x0 = int(np.clip(cx - s // 2, 0, x.shape[-1] - s))
+            xs.append(xi[:, y0:y0 + s, x0:x0 + s])
+            ys.append(yi[y0:y0 + s, x0:x0 + s])
+        x, y = torch.stack(xs), torch.stack(ys)
     x, y = x.to(dev), y.to(dev)
     steps = 300 if dev.type == "cuda" else 150
     torch.manual_seed(0)

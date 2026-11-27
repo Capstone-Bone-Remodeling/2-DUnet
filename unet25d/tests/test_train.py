@@ -5,10 +5,10 @@ import train
 
 
 def test_poly_lr():
-    assert train.poly_lr(0) == pytest.approx(0.01)
-    assert train.poly_lr(500) == pytest.approx(0.01 * 0.5 ** 0.9)
-    assert train.poly_lr(999) > 0
-    assert train.poly_lr(1000) == pytest.approx(0.0)
+    assert train.poly_lr(0, 1000) == pytest.approx(0.01)
+    assert train.poly_lr(500, 1000) == pytest.approx(0.01 * 0.5 ** 0.9)
+    assert train.poly_lr(999, 1000) > 0
+    assert train.poly_lr(1000, 1000) == pytest.approx(0.0)
 
 
 def test_pad_to_multiple():
