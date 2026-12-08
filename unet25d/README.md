@@ -27,7 +27,7 @@ Settings in `contract.py` that follow from this data:
 | --- | --- | --- |
 | `SPECIMEN_OF` | `BC##_D#` → `BC##` | every day of one bone stays in one split; add new stacks here |
 | `TEST_CASES` | `["BC08_D0", "BC08_D2"]` | locked test set: bone BC08, both days (set 2026-12-08). Score it once, at the end |
-| `N_FOLDS` | 4 | cross-validation over the other 6 bones, 1–2 whole bones per fold (spec: 5) |
+| `N_FOLDS` | 5 | cross-validation over the other 6 bones, 1–2 whole bones per fold (as in the spec) |
 | `SURFACE_RULE` | `"first"` | slice 0 is the surface as acquired; the spec's "brighter end" rule disagrees between days |
 | `Z_SPACING_UM` | `None` | z step unknown; run the converter with `--z-spacing-unknown` (records 1.0 as a placeholder) until it is known |
 | `SPACING_RTOL` | 0.5% | day 0 and day 2 xy spacing differ by 0.16% (< 1 px) |
@@ -45,7 +45,7 @@ python prepare_split_dyes.py --src /projects/HaaseLab/capstone/capstone_data/dat
                              --z-spacing-unknown   # 1. dataset/ -> imagesTr/, labelsTr/, dyeTr/
 python plan.py                           # 2. -> plan.json (commit it)
 python verify.py --plan plan.json        # 3. pre-training checks
-K=5 sbatch train.sbatch                  # 4. 4 folds on the cluster (or: python train.py --plan plan.json --fold 0 --k 5)
+K=5 sbatch train.sbatch                  # 4. 5 folds on the cluster (or: python train.py --plan plan.json --fold 0 --k 5)
 python evaluate.py --plan plan.json --k 5 --split val --save-masks   # 5. CV score per bone
 python dye_threshold.py --inspect        # 6. per-dye intensities inside the cavity
 python dye_threshold.py --fit            #    thresholds that best match the dye ground truth

@@ -58,7 +58,7 @@ SPECIMEN_OF: dict[str, str] | None = {
 
 # Case ids held out as the locked test set (whole specimens only). [] = no test set.
 # Decided 2026-11-23: with 4 bones there is no test set; 4-fold leave-one-bone-out CV only.
-# 2026-12-08: 7 bones; BC08 (both days) is the locked test set, 6 bones in 4 CV folds.
+# 2026-12-08: 7 bones; BC08 (both days) is the locked test set, 6 bones in 5 CV folds.
 TEST_CASES: list[str] | None = ["BC08_D0", "BC08_D2"]
 
 # Voxel spacing is read from TIFF metadata. Use this ONLY if the raw TIFFs carry none:
@@ -113,7 +113,7 @@ GRAD_CLIP_NORM = 12.0        # nnU-Net default (spec silent)
 FOREGROUND_OVERSAMPLE = 1 / 3
 MIN_BATCH_SIZE = 2
 MAX_BATCH_FRACTION = 0.05    # one minibatch holds <= 5% of all training voxels
-N_FOLDS = 4                  # bone-grouped folds (spec: 5); 7 bones -> 1-2 bones per fold
+N_FOLDS = 5                  # bone-grouped folds, as in the spec (2026-12-08); 6 CV bones -> 1-2 per fold
 CHECKPOINT_EVERY = 50        # epochs between latest.pt saves
 AMP_DTYPE = torch.float16    # V100 has no bfloat16
 
