@@ -47,6 +47,9 @@ RAW_AXIS_ORDER: str | None = None          # e.g. "ZCYX"
 # Stacks are named <bone>_D<day> (day 0, 2, 4); every day of one bone is one specimen.
 # Add new stacks here as they are imaged.
 SPECIMEN_OF: dict[str, str] | None = {
+    "BC05_D0": "BC05", "BC05_D2": "BC05",     # added 2026-12-07 from lab folders
+    "BC06_D0": "BC06", "BC06_D2": "BC06",     # BC5_1_0203, BC6_2_0203, BC7_3_0203
+    "BC07_D0": "BC07", "BC07_D2": "BC07",     # (their files call them BC1, BC2, BC3)
     "BC08_D0": "BC08", "BC08_D2": "BC08",
     "BC12_D0": "BC12", "BC12_D2": "BC12",
     "BC13_D0": "BC13",
@@ -55,7 +58,8 @@ SPECIMEN_OF: dict[str, str] | None = {
 
 # Case ids held out as the locked test set (whole specimens only). [] = no test set.
 # Decided 2026-11-23: with 4 bones there is no test set; 4-fold leave-one-bone-out CV only.
-TEST_CASES: list[str] | None = []
+# 2026-12-08: 7 bones; BC08 (both days) is the locked test set, 6 bones in 4 CV folds.
+TEST_CASES: list[str] | None = ["BC08_D0", "BC08_D2"]
 
 # Voxel spacing is read from TIFF metadata. Use this ONLY if the raw TIFFs carry none:
 # (z, y, x) in micrometres, applied to every stack.
@@ -109,7 +113,7 @@ GRAD_CLIP_NORM = 12.0        # nnU-Net default (spec silent)
 FOREGROUND_OVERSAMPLE = 1 / 3
 MIN_BATCH_SIZE = 2
 MAX_BATCH_FRACTION = 0.05    # one minibatch holds <= 5% of all training voxels
-N_FOLDS = 4                  # leave-one-bone-out with 4 bones (spec: 5; fewer specimens)
+N_FOLDS = 4                  # bone-grouped folds (spec: 5); 7 bones -> 1-2 bones per fold
 CHECKPOINT_EVERY = 50        # epochs between latest.pt saves
 AMP_DTYPE = torch.float16    # V100 has no bfloat16
 

@@ -5,15 +5,20 @@ input channels and predicts a binary cavity mask for the top slice. A thresholdi
 then marks dye pixels inside the cavity. Built to *2.5D U-Net Build Specification*
 (Nov 22, 2026). Design choices are explained in each module's docstring.
 
-## Our data (as of 2026-11-23)
+## Our data (as of 2026-12-07)
 
-6 stacks from 4 bones: `BC08_D0`, `BC08_D2`, `BC12_D0`, `BC12_D2`, `BC13_D0`, `BC14_D0`
-(bone `BC##`, imaging day `D0`/`D2`/`D4`). Delivered in
-`/projects/HaaseLab/capstone/capstone_data/dataset/`:
+12 stacks from 7 bones: `BC05_D0`, `BC05_D2`, `BC06_D0`, `BC06_D2`, `BC07_D0`, `BC07_D2`,
+`BC08_D0`, `BC08_D2`, `BC12_D0`, `BC12_D2`, `BC13_D0`, `BC14_D0` (bone `BC##`, imaging day
+`D0`/`D2`/`D4`). Delivered in `/projects/HaaseLab/capstone/capstone_data/dataset/`.
+BC05–BC07 were added on 2026-12-07 from the lab folders `BC5_1_0203`, `BC6_2_0203` and
+`BC7_3_0203`, where the files are named BC1, BC2 and BC3. Three of them needed fixing
+before they matched this layout (see `build_dataset.py` and `README.txt` that came with
+them): BC05_D2 was cropped, BC06_D0 got the cavity ROI from its threshold files, and
+BC07_D0 dye1 was cut to the 39 slices that dye2 covers.
 
 | Folder | File | Content |
 | --- | --- | --- |
-| `imagesTr/` | `<STACK>_dye1_0000.tif`, `<STACK>_dye2_0000.tif` | (Z, H, W) uint8, one dye per file, 45–50 slices, 450 × 443 px. The ImageJ ROI saved in the file outlines the bone cavity |
+| `imagesTr/` | `<STACK>_dye1_0000.tif`, `<STACK>_dye2_0000.tif` | (Z, H, W) uint8, one dye per file, 39–53 slices, about 400–500 px per side (varies by stack). The ImageJ ROI saved in the file outlines the bone cavity |
 | `labelsTr/` | `<STACK>_dye1.tif`, `<STACK>_dye2.tif` | (Z, H, W) 0/1 dye ground truth (thresholded dye vs background) |
 
 Settings in `contract.py` that follow from this data:
@@ -21,8 +26,8 @@ Settings in `contract.py` that follow from this data:
 | Setting | Value | Why |
 | --- | --- | --- |
 | `SPECIMEN_OF` | `BC##_D#` → `BC##` | every day of one bone stays in one split; add new stacks here |
-| `TEST_CASES` | `[]` | 4 bones are too few for a held-out test set |
-| `N_FOLDS` | 4 | leave-one-bone-out cross-validation (spec: 5) |
+| `TEST_CASES` | `["BC08_D0", "BC08_D2"]` | locked test set: bone BC08, both days (set 2026-12-08). Score it once, at the end |
+| `N_FOLDS` | 4 | cross-validation over the other 6 bones, 1–2 whole bones per fold (spec: 5) |
 | `SURFACE_RULE` | `"first"` | slice 0 is the surface as acquired; the spec's "brighter end" rule disagrees between days |
 | `Z_SPACING_UM` | `None` | z step unknown; run the converter with `--z-spacing-unknown` (records 1.0 as a placeholder) until it is known |
 | `SPACING_RTOL` | 0.5% | day 0 and day 2 xy spacing differ by 0.16% (< 1 px) |
